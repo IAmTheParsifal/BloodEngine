@@ -1,0 +1,4 @@
+namespace project
+
+/// Package placeholder; project manifest v1 and scene/asset cross-validation are implemented here (BE-030/041).
+pub const PACKAGE_VERSION: str = "0.1.0"

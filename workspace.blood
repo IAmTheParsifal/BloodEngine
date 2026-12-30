@@ -5,6 +5,7 @@ Workspace {
         "engine/ecs",
         "engine/scene",
         "engine/assets",
+        "engine/project",
         "engine/physics/2d",
         "engine/physics/3d",
         "tools/cli",
