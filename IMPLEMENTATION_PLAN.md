@@ -1230,10 +1230,11 @@ BloodEngine succeeds when an AI coding agent can reliably create, modify, build,
 
 ## 17. Task board (maintained by Agent 0)
 
-**Last updated:** 2026-12-30 (Foundation 1 committed · specialists relaunched)
+**Last updated:** 2026-12-30 (integration batch `304a076`: scene v1, CLI skeleton, physics queries, render_api/NullRenderer slice; 71/71 VM tests)
 **Current milestone:** M0 — Feasibility (Stage A) **and** M1-track pure-logic foundation (explicitly authorized by Agent 0 while native toolchain/SDL3 are unavailable)
 **Toolchain state:** Blood 0.0.27 pinned and verified for `blood check`, `blood lint`, `blood test --engine vm`. Native builds are blocked: Clang/MSVC/Windows SDK and SDL3 are not installed on the build machine. See `AGENTS.md` and `docs/setup.md`.
-**Specialist sessions:** Agent 1–4 are active persistent sessions. Their first launch failed on the default free-model daily limit before writing files; relaunched on a free model alias. Agent 0 is not acting as default implementer beyond the Foundation 1 stopgap below.
+**Verified workspace baseline (`304a076`):** `blood check` PASS, `blood lint` 0 findings, `blood test --engine vm` 71/71 passed (core 5, math 9, ecs 5, scene 10, cli 10, physics2d 10, physics3d 11, render_api 11). VM-only verification; no native/GPU claim.
+**Specialist sessions:** Agent 1–4 are active persistent sessions. Free-model routes were exhausted/unreachable; sessions now run on the paid `deepseek/deepseek-flash` route per project-owner instruction.
 
 ### Milestone status
 
@@ -1253,9 +1254,21 @@ BloodEngine succeeds when an AI coding agent can reliably create, modify, build,
 | M0-BOOTSTRAP | Agent 0 | P0 | — | DONE | `AGENTS.md`, `ADR/0001`–`0004`, `docs/contracts/m0_spike_contract.md`, task board, git repo, GitHub remote `origin` (`IAmTheParsifal/BloodEngine`), E:-only storage rule. |
 | FOUNDATION-1 (stopgap, commit `a06a775`) | Agent 0 → handoff to Agent 2 | P0 | M0-BOOTSTRAP | DONE (review pending by Agent 2 under scene task) | `workspace.blood` (members core/math/ecs, toolchain `0.0.27`), `engine/core` (ErrorCode/ErrorContext/Error, `Handle<T>`), `engine/math` (Vec2/3/4, Mat3/4, Quat, Transform), `engine/ecs` (Entity, Entities registry, `SparseSet<T>`, TransformHierarchy). Verified: `blood check` clean, `blood lint` 0 findings, `blood test --engine vm` 19/19 passed. Covers core of BE-011..BE-017, BE-020..BE-028. |
 | M0-PLATFORM (pre-work for BE-001..BE-005, BE-009) | Agent 1 | P0 | M0-BOOTSTRAP | DONE (`6408afe`) | `docs/setup.md` (verified commands, missing prerequisites, E:-only env, proposed pins, untested install steps); `docs/proposals/platform_graphics_boundary.md` (reviewed by Agent 3, approved in `docs/contracts/m0_spike_contract.md` §6). Native spike still blocked: Clang/MSVC/Windows SDK and SDL3 not installed. |
-| BE-030/031/032/033-scene (first slice) | Agent 2 | P0 | FOUNDATION-1 | ASSIGNED | `engine/scene` package (v1 JSON scene format, schema, deterministic serialization, validated deserialization with `core.Error` context, ECS round-trip), `schemas/scene.schema.json`, `docs/scene_format.md`, tests. |
+| BE-030/031/032/033-scene (first slice) | Agent 2 | P0 | FOUNDATION-1 | DONE (`304a076`) | `engine/scene` (v1 JSON scene format, validated parse with `core.Error` context, deterministic serialization, ECS instantiation, atomic load), `schemas/scene.schema.json`, `docs/scene_format.md`; 10/10 VM tests; approved `core.ErrorCode` additions (+11 variants). |
+| BE-100/109-prework — CLI skeleton | Agent 1 | P0 | M0-PLATFORM | DONE (`304a076`) | `tools/cli` (`version`/`help`, `--format text\|json`, JSON envelope valid on success/failure, exit codes 0/2, planned commands fail closed), `docs/cli_contract.md`; 10/10 VM tests. |
+| BE-085/086/089/090/091-slice — physics queries | Agent 4 | P0 | math | DONE (`304a076`) | `engine/physics/2d` (Aabb2/Circle2 overlaps, raycasts, nearest-hit), `engine/physics/3d` (Aabb3/Sphere3/AABB-sphere overlaps, raycasts, nearest-hit), `docs/physics.md`; 21/21 VM tests. |
+| BE-050/018/056-slice — render_api + NullRenderer | Agent 3 | P0 | core, math | DONE (`304a076`) | `engine/renderer/api` (typed handles, descriptors, PresentMode, NullRenderer frame/resource lifecycle, recorded-frame accessors, index+generation resource tables, diagnostics counters), `docs/renderer.md`; 11/11 VM tests. Deviations accepted in contract §8. |
 | M0-GRAPHICS (pre-work for BE-006..BE-008, BE-050) | Agent 3 | P0 | M0-BOOTSTRAP | DONE (`6dc2842`) | `docs/proposals/renderer_contract.md` (10 sections, environment scan, FFI probe 4/4 VM tests, platform boundary review); approved with decisions in `docs/contracts/m0_spike_contract.md` §6. SDL_GPU spike still blocked on SDL3 + native toolchain. |
 | M0-QA (pre-work for BE-019, BE-103, BE-135) | Agent 4 | P0 | M0-BOOTSTRAP | DONE | `docs/proposals/test_strategy.md` (VM workflow evidence, test layout/policy, runtime update order, BE-019a harness definition); approved with decisions in `docs/contracts/m0_spike_contract.md` §7. |
+
+### Next round assignments (M1-track, pure logic; dispatched after `304a076`)
+
+| Task | Owner | Priority | Dependencies | Status | Deliverable |
+|---|---|---|---|---|---|
+| BE-011/012/013 — lifecycle contract, clock/time APIs, fixed-step scheduler | Agent 2 | P0 | FOUNDATION-1 | ASSIGNED | `engine/core` additions + tests (explicit init/run/shutdown lifecycle with reverse unwind; deterministic clock/time; fixed-step accumulator per contract §7.2: 60 Hz, 0.25 s clamp, max 8 catch-up, dropped-step counter, non-finite/negative delta handling). Unlocks BE-019a. |
+| BE-092 — 2D spatial-grid broadphase | Agent 4 | P1 | physics2d slice | ASSIGNED | `engine/physics/2d` broadphase + property tests (never drops true overlaps, deterministic candidate pairs, query API); no ECS dependency. Then BE-019a once CORE-TIME lands. |
+| BE-105/106-slice — CLI `validate` and `inspect` over scene JSON | Agent 1 | P0 | CLI skeleton, scene v1 | ASSIGNED | Pure CLI commands consuming `scene` package: `validate` (lenient warnings / strict errors with structured context), `inspect` (deterministic entity/component/hierarchy summary, text + JSON), tests; update `docs/cli_contract.md`. |
+| BE-060/070 — 2D orthographic and 3D perspective camera math | Agent 3 | P0 | render_api slice, math | ASSIGNED | `render_2d` / `render_3d` camera projection/view math per ADR 0004 (right-handed, -Z forward, depth [0,1], 2D screen mapping rules) + resize/viewport tests. |
 
 **Authorization note:** Because the host lacks Clang/MSVC/Windows SDK and SDL3, Agent 0 authorizes pure-logic engine foundation work that has no native/GPU dependency (tested via `blood check`, `blood lint`, `blood test --engine vm`). Native platform, SDL_GPU spike, and anything requiring compiled binaries remain blocked until the human approves an E:-only toolchain/SDL3 install plan. M0 stays IN PROGRESS; no milestone gate is claimed.
 
