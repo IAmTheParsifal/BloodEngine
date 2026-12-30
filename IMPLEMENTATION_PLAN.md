@@ -1230,9 +1230,10 @@ BloodEngine succeeds when an AI coding agent can reliably create, modify, build,
 
 ## 17. Task board (maintained by Agent 0)
 
-**Last updated:** 2026-12-30 (bootstrap)
-**Current milestone:** M0 — Feasibility (Stage A: conventions, contracts, toolchain verification)
+**Last updated:** 2026-12-30 (Foundation 1 committed · specialists relaunched)
+**Current milestone:** M0 — Feasibility (Stage A) **and** M1-track pure-logic foundation (explicitly authorized by Agent 0 while native toolchain/SDL3 are unavailable)
 **Toolchain state:** Blood 0.0.27 pinned and verified for `blood check`, `blood lint`, `blood test --engine vm`. Native builds are blocked: Clang/MSVC/Windows SDK and SDL3 are not installed on the build machine. See `AGENTS.md` and `docs/setup.md`.
+**Specialist sessions:** Agent 1–4 are active persistent sessions. Their first launch failed on the default free-model daily limit before writing files; relaunched on a free model alias. Agent 0 is not acting as default implementer beyond the Foundation 1 stopgap below.
 
 ### Milestone status
 
@@ -1245,15 +1246,18 @@ BloodEngine succeeds when an AI coding agent can reliably create, modify, build,
 | M4 — Agent tools and editor | NOT STARTED | Requires M3. |
 | M5 — Stabilization | NOT STARTED | Requires M4. |
 
-### Stage A assignments (current round)
+### Stage A / M1-track assignments (current round)
 
 | Task | Owner | Priority | Dependencies | Status | Deliverable / blocker |
 |---|---|---|---|---|---|
-| M0-BOOTSTRAP | Agent 0 | P0 | — | DONE | `AGENTS.md`, `ADR/0001`–`0004`, `docs/contracts/m0_spike_contract.md`, this task board, git repo initial commit. |
-| M0-PLATFORM (pre-work for BE-001..BE-005, BE-009) | Agent 1 | P0 | M0-BOOTSTRAP | ASSIGNED | `docs/setup.md`, `docs/proposals/platform_graphics_boundary.md`. Blocked: Clang/MSVC/Windows SDK and SDL3 not installed. |
-| M0-CORE (pre-work for BE-014, BE-017, BE-020..BE-028, BE-030..BE-037) | Agent 2 | P0 | M0-BOOTSTRAP | ASSIGNED | `docs/proposals/core_foundation_contract.md` + Blood 0.0.27 compile/VM-test probe evidence. |
-| M0-GRAPHICS (pre-work for BE-006..BE-008, BE-050) | Agent 3 | P0 | M0-BOOTSTRAP | ASSIGNED | `docs/proposals/renderer_contract.md`; reviewer of platform↔graphics boundary. Blocked on SDL3 + native toolchain for the spike itself. |
-| M0-QA (pre-work for BE-019, BE-103, BE-135) | Agent 4 | P0 | M0-BOOTSTRAP | ASSIGNED | `docs/proposals/test_strategy.md`. |
+| M0-BOOTSTRAP | Agent 0 | P0 | — | DONE | `AGENTS.md`, `ADR/0001`–`0004`, `docs/contracts/m0_spike_contract.md`, task board, git repo, GitHub remote `origin` (`IAmTheParsifal/BloodEngine`), E:-only storage rule. |
+| FOUNDATION-1 (stopgap, commit `a06a775`) | Agent 0 → handoff to Agent 2 | P0 | M0-BOOTSTRAP | DONE (review pending by Agent 2 under scene task) | `workspace.blood` (members core/math/ecs, toolchain `0.0.27`), `engine/core` (ErrorCode/ErrorContext/Error, `Handle<T>`), `engine/math` (Vec2/3/4, Mat3/4, Quat, Transform), `engine/ecs` (Entity, Entities registry, `SparseSet<T>`, TransformHierarchy). Verified: `blood check` clean, `blood lint` 0 findings, `blood test --engine vm` 19/19 passed. Covers core of BE-011..BE-017, BE-020..BE-028. |
+| M0-PLATFORM (pre-work for BE-001..BE-005, BE-009) | Agent 1 | P0 | M0-BOOTSTRAP | ASSIGNED | `docs/setup.md`, `docs/proposals/platform_graphics_boundary.md`. Native spike still blocked: Clang/MSVC/Windows SDK and SDL3 not installed. |
+| BE-030/031/032/033-scene (first slice) | Agent 2 | P0 | FOUNDATION-1 | ASSIGNED | `engine/scene` package (v1 JSON scene format, schema, deterministic serialization, validated deserialization with `core.Error` context, ECS round-trip), `schemas/scene.schema.json`, `docs/scene_format.md`, tests. |
+| M0-GRAPHICS (pre-work for BE-006..BE-008, BE-050) | Agent 3 | P0 | M0-BOOTSTRAP | ASSIGNED | `docs/proposals/renderer_contract.md`; reviewer of platform↔graphics boundary. SDL_GPU spike still blocked on SDL3 + native toolchain. |
+| M0-QA (pre-work for BE-019, BE-103, BE-135) | Agent 4 | P0 | M0-BOOTSTRAP | ASSIGNED | `docs/proposals/test_strategy.md` (headless VM workflow evidence, test layout/policy, runtime update order, first harness task definition). |
+
+**Authorization note:** Because the host lacks Clang/MSVC/Windows SDK and SDL3, Agent 0 authorizes pure-logic engine foundation work that has no native/GPU dependency (tested via `blood check`, `blood lint`, `blood test --engine vm`). Native platform, SDL_GPU spike, and anything requiring compiled binaries remain blocked until the human approves an E:-only toolchain/SDL3 install plan. M0 stays IN PROGRESS; no milestone gate is claimed.
 
 ### M0 backlog status (Epic 00)
 
