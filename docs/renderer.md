@@ -10,8 +10,8 @@ and `docs/contracts/m0_spike_contract.md` §6.
 |---|---|---|---|
 | `engine/renderer/api/` | `render_api` | Implemented (pure Blood, VM-testable) | `core`, `math` |
 | `engine/renderer/common/` | `render_common` | Deferred (BE-051+) | `core`, `math`, `render_api` |
-| `engine/renderer/2d/` | `render_2d` | Deferred (BE-052+) | `core`, `math`, `render_api`, `render_common` |
-| `engine/renderer/3d/` | `render_3d` | Deferred (BE-053+) | `core`, `math`, `render_api`, `render_common` |
+| `engine/renderer/2d/` | `render_2d` | Camera math implemented (BE-060); sprites/batching deferred (BE-061+) | `core`, `math` |
+| `engine/renderer/3d/` | `render_3d` | Perspective camera math implemented (BE-070); mesh path deferred (BE-071+) | `core`, `math` |
 | `engine/renderer/sdl_gpu/` | `render_sdlgpu` | Blocked (BE-006/BE-055: SDL3 not available) | `platform`, `core`, `math`, `render_api`, `render_common` |
 
 `render_api` contains no SDL/native/platform types and no raw pointers.
@@ -111,6 +111,123 @@ Recorded-frame accessors on `Device` (frames are appended at `submit`):
 `PassRecord.first_draw`/`draw_count` index into the frame's flat draw list (`frame_draw`).
 Out-of-range frame/pass/draw indices return `None` (or `0` for counts).
 
+## Camera math (`render_2d` / `render_3d`)
+
+Pure value types and functions in `engine/renderer/2d/camera.blood` (package `render_2d`,
+BE-060) and `engine/renderer/3d/camera.blood` (package `render_3d`, BE-070). Both packages
+depend only on `core` and `math`: no SDL/GPU/platform types, no raw pointers, all angles in
+radians, `f32`, column-major `math.Mat4`, column vectors (`v' = M * v`), right-handed +Y up,
+camera looks along -Z. Engine clip space: NDC x/y in [-1, 1] with +Y up, depth in [0, 1]
+(near -> 0, far -> 1). Backend clip-space conversion (if any) stays in `render_sdlgpu`.
+
+Error approach: every fallible function returns `fails { core.Error }` and rejects invalid
+input with `core.ErrorCode.InvalidArgument`, an actionable message, and `context.field`
+naming the parameter. Camera parameters are validated by every function (including
+`view_matrix`); no function silently clamps or substitutes defaults.
+
+### 2D orthographic camera (`render_2d.Camera2D`, BE-060)
+
+`Camera2D { center: Vec2 = (0, 0), ortho_height: f32 = 10.0, near: f32 = -1.0, far: f32 = 1.0 }`
+(`DEFAULT_ORTHO_HEIGHT = 10.0`). `center` is the world point shown at the viewport center;
+`ortho_height` is the vertical world span; `near`/`far` are signed distances along the view
+direction (-Z) of the near/far depth planes.
+
+For a viewport `w x h` (pixels), `aspect = w / h`, `half_h = ortho_height / 2`,
+`half_w = half_h * aspect`:
+
+- View: `T(-center.x, -center.y, 0)`; view coordinates are `(x - center.x, y - center.y, z)`.
+- NDC: `x_ndc = (x - center.x) / half_w`, `y_ndc = (y - center.y) / half_h` (+X right, +Y up;
+  world origin at viewport center for the default camera).
+- Depth: `depth = (-z_view - near) / (far - near)`. `near` maps to 0, `far` maps to 1 and
+  depth grows as world z decreases. With the defaults (near = -1, far = 1) the world z = 0
+  plane sits at depth 0.5, world z = +1 at 0 and world z = -1 at 1.
+- Projection matrix columns: `(1/half_w, 0, 0, 0)`, `(0, 1/half_h, 0, 0)`,
+  `(0, 0, -1/(far - near), 0)`, `(0, 0, -near/(far - near), 1)`; `view_projection = P * V`.
+- Resize/aspect policy: resizing keeps `ortho_height` (vertical span) fixed; horizontal span
+  is `ortho_height * aspect` (`visible_size` returns `(ortho_height * aspect, ortho_height)`).
+  The world point `center` stays at the viewport center for any aspect.
+
+Pixel-space boundary (top-left origin, +X right, +Y down, pixels; used only here, never in
+world data): `pixels_per_unit = h / ortho_height` (uniform, so aspect never distorts):
+
+- `world_to_screen(c, w, h, world)`: `sx = (world.x - center.x) * ppu + w/2`,
+  `sy = h/2 - (world.y - center.y) * ppu`.
+- `screen_to_world(c, w, h, screen)`: exact inverse (`world.x = center.x + (sx - w/2) / ppu`,
+  `world.y = center.y + (h/2 - sy) / ppu`).
+- Consistent with `view_projection` followed by `sx = (ndc.x * 0.5 + 0.5) * w`,
+  `sy = (1 - (ndc.y * 0.5 + 0.5)) * h`. Screen positions outside the viewport extrapolate
+  without clamping. Asymmetric check (800x600, default camera): world `(0,0) -> (400,300)`,
+  `(1,0) -> (460,300)`, `(0,1) -> (400,240)`, `(-3,-2) -> (220,420)`.
+
+API:
+- `Camera2D.view_matrix(c) -> Mat4`
+- `Camera2D.projection_matrix(c, viewport_width, viewport_height) -> Mat4`
+- `Camera2D.view_projection(c, viewport_width, viewport_height) -> Mat4`
+- `Camera2D.visible_size(c, viewport_width, viewport_height) -> Vec2`
+- `Camera2D.world_to_ndc(c, viewport_width, viewport_height, world: Vec2) -> Vec3` (x/y NDC, z depth in [0, 1])
+- `Camera2D.world_to_screen(c, viewport_width, viewport_height, world: Vec2) -> Vec2`
+- `Camera2D.screen_to_world(c, viewport_width, viewport_height, screen: Vec2) -> Vec2`
+
+Invalid inputs (all `INVALID_ARGUMENT`): `center` non-finite (field `center`);
+`ortho_height` non-finite or <= 0 (`ortho_height`); `near` non-finite (`near`); `far`
+non-finite or `far <= near` (`far`); viewport width/height zero (`viewport_width`,
+`viewport_height`); non-finite world/screen coordinates (`world`, `screen`).
+
+### 3D perspective camera (`render_3d.Camera3D`, BE-070)
+
+`Camera3D { position: Vec3 = (0,0,0), rotation: Quat = identity, fov_y: f32 = 1.0471976,
+near: f32 = 0.1, far: f32 = 1000.0 }` (`DEFAULT_FOV_Y = 1.0471976` rad = 60 deg).
+
+- Rotation: quaternion `(x, y, z, w)` from camera space to world space; identity looks along
+  -Z with +Y up. The quaternion is normalized when used; a zero-length or non-finite
+  rotation is rejected.
+- View: `R = Mat4.from_quat(normalize(rotation))`, `view = transpose(R) * T(-position)`. View
+  space has the camera at the origin looking along -Z, +X right, +Y up; points in front of
+  the camera have `z_view < 0`.
+- Look-at: `Camera3D.from_look_at(eye, target, up) -> Camera3D` builds a camera at `eye`
+  looking at `target` with `up` as approximate world up and default projection fields:
+  `forward = normalize(target - eye)`, `right = normalize(cross(forward, up))`,
+  `true_up = cross(right, forward)`; the camera basis columns `(right, true_up, -forward)`
+  are converted to the rotation quaternion. Fails for non-finite inputs (`eye`, `target`,
+  `up`), `target == eye` (`target`), or `up` collinear with the view direction (`up`).
+- Projection (`aspect = w / h` for a pixel viewport, or explicit `aspect > 0`):
+  `focal = 1 / tan(fov_y / 2)`. Columns: `(focal / aspect, 0, 0, 0)`, `(0, focal, 0, 0)`,
+  `(0, 0, far / (near - far), -1)`, `(0, 0, near * far / (near - far), 0)`.
+- Clip space: `x_clip = (focal / aspect) * x_view`, `y_clip = focal * y_view`,
+  `z_clip = (far / (near - far)) * z_view + near * far / (near - far)`, `w_clip = -z_view`.
+  For distance `d = -z_view`: `depth = (far / (far - near)) * (1 - near / d)`, so
+  `d = near -> 0`, `d = far -> 1` (hyperbolic depth; not linear in distance).
+  `x_ndc = x_view / (d * tan(fov_y / 2) * aspect)`, `y_ndc = y_view / (d * tan(fov_y / 2))`
+  (+X right, +Y up). `view_projection = P * V`.
+- Resize: aspect follows the pixel viewport (`projection_matrix` / `view_projection`);
+  `projection_matrix_aspect` / `view_projection_aspect` take an explicit aspect. Changing
+  aspect scales NDC x only; vertical projection depends on `fov_y` only.
+
+API:
+- `Camera3D.from_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Camera3D`
+- `Camera3D.view_matrix(c) -> Mat4`
+- `Camera3D.projection_matrix_aspect(c, aspect) -> Mat4`
+- `Camera3D.projection_matrix(c, viewport_width, viewport_height) -> Mat4`
+- `Camera3D.view_projection_aspect(c, aspect) -> Mat4`
+- `Camera3D.view_projection(c, viewport_width, viewport_height) -> Mat4`
+
+Invalid inputs (all `INVALID_ARGUMENT`): `position` non-finite (`position`); `rotation`
+non-finite or zero-length (`rotation`); `fov_y` non-finite or outside the open interval
+`(0, pi)` (`fov_y`); `near` non-finite or <= 0 (`near`); `far` non-finite or `far <= near`
+(`far`); explicit aspect non-finite or <= 0 (`aspect`); viewport width/height zero
+(`viewport_width`, `viewport_height`).
+
+### Deferred camera work
+
+- 2D: sprite/quad draw path, sorting/batching, camera rotation/zoom-to-fit/smoothing, pixel
+  snapping, sub-viewport rectangles (camera helpers currently take a pixel viewport size).
+- 3D: mesh draw path, depth resources, frustum culling (BE-077), 3D orthographic/off-axis or
+  stereo projection variants, quaternion Euler helpers, camera controls.
+- Backend clip-space conversion (Y flip, depth remap) and viewport origin handling remain in
+  `render_sdlgpu` (BE-055/BE-006); no backend-specific logic exists in the camera packages.
+- `render_2d` / `render_3d` do not yet depend on `render_api` types; wiring camera data into
+  frame/pass encoding and draw packets is deferred to the sprite/mesh draw tasks.
+
 ## Known limitations / deferred pieces
 
 - SDL_GPU backend, window surface attach and real GPU resources: blocked until SDL3/native
@@ -122,8 +239,8 @@ Out-of-range frame/pass/draw indices return `None` (or `0` for counts).
   viewport/scissor state beyond recording: deferred (BE-051+).
 - Index element type (`U16`/`U32`), texture binding slots, shader stage/handle correspondence
   and shader blob validation beyond non-empty checks: deferred (BE-051+).
-- 2D/3D camera math, batching, render graph, multi-frame-in-flight, offscreen targets and
-  lighting: deferred (BE-052/BE-053/BE-060+).
+- 2D sprite/mesh draw paths, batching, render graph, multi-frame-in-flight, offscreen targets
+  and lighting: deferred (BE-061/BE-071/BE-060+).
 - A failed `submit` with an open pass aborts the frame (the frame token is consumed); the
   device is immediately reusable. A failed `begin_frame` does not consume anything.
 - `Surface` and `RenderPassDesc` are `Copy`; pending frames are still protected by the device

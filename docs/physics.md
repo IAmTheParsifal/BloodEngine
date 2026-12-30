@@ -4,7 +4,7 @@ Pure-logic geometric queries live in two Blood packages:
 
 | Package | Location | Namespace | Purpose |
 |---|---|---|---|
-| `physics2d` | `engine/physics/2d` | `physics2d` | 2D AABB/circle overlap, ray vs AABB/circle, nearest-hit fold |
+| `physics2d` | `engine/physics/2d` | `physics2d` | 2D AABB/circle overlap, ray vs AABB/circle, nearest-hit fold, spatial-grid broadphase |
 | `physics3d` | `engine/physics/3d` | `physics3d` | 3D AABB/sphere overlap, AABB/sphere overlap, ray vs AABB/sphere, nearest-hit fold |
 
 Both packages depend only on `math` (`math.Vec2`, `math.Vec3`, `math.TOLERANCE`). They contain
@@ -88,6 +88,62 @@ deterministically: `None` is ignored, hits with negative or non-finite distance 
 the smallest non-negative distance wins, and `a` is kept on an exact distance tie. Use it to
 reduce multiple shape hits to one nearest hit without allocating a list.
 
+## 2D broadphase (spatial grid)
+
+`physics2d.SpatialGrid2` is a deterministic, pure-logic spatial-grid broadphase keyed by
+caller-provided stable `u64` ids (no ECS dependency). It has no global state.
+
+API:
+
+- `SpatialGrid2.new(cell_size: f32) -> Option<SpatialGrid2>`: returns `None` unless
+  `cell_size` is finite and `> 0`.
+- `insert(id, aabb) -> bool`: inserts a new id; returns `false` (grid unchanged) for an
+  invalid AABB or an id already present (duplicate inserts are rejected, not upserted).
+- `update(id, aabb) -> bool`: replaces an existing id's AABB and moves its cells; returns
+  `false` (grid unchanged) for an invalid AABB or unknown id.
+- `remove(id) -> bool`: removes an existing id; `false` if absent.
+- `contains(id) -> bool`, `len() -> u64`, `clear()`.
+- `candidate_pairs() -> Vec<BroadphasePair2>`: unique unordered pairs normalized to
+  `a < b` (`BroadphasePair2 { a, b }`), sorted ascending by `(a, b)`.
+- `query_aabb(query) -> Vec<u64>`: sorted unique candidate ids (superset of objects whose
+  AABBs overlap `query` under `overlap_aabb2`; callers narrow-test).
+
+Cell and large-object rules:
+
+- AABB coverage uses closed extents: both `min` and `max` map to
+  `floor(coord / cell_size)` per axis. Boxes touching on a cell boundary share a cell, and
+  negative coordinates use floor (`-0.5 / 1.0 -> cell -1`). Zero-extent AABBs (points,
+  lines) use the same rule (a point occupies one cell) and remain candidates for
+  overlapping boxes.
+- An object occupying more than `MAX_CELLS_PER_OBJECT` (`256`) cells, or whose cell
+  coordinates exceed the internal ±1e15 clamp (extreme finite world coordinates), becomes
+  a **large object**. Large objects are always paired with every other object and always
+  returned by `query_aabb`, so no true overlap can be dropped. A query AABB that is itself
+  large returns every object id.
+- Inputs are validated: non-finite or inverted (`min > max`) AABBs are rejected by
+  `insert`/`update` and make `query_aabb` return an empty list. `Aabb2` constructors
+  normalize inverted corners; direct struct literals are rejected if inverted.
+- Candidate pairs are a superset of true `overlap_aabb2` overlaps: objects sharing a cell
+  are paired even if their AABBs do not overlap (false positives are narrowed by the
+  caller). Output ordering is deterministic and independent of insertion order.
+
+Invariants (covered by VM tests in `broadphase_tests.blood`):
+
+- Zero false negatives: every pair with `overlap_aabb2(a, b)` appears in
+  `candidate_pairs()`.
+- No duplicate pairs; pairs strictly normalized and lexicographically sorted; query ids
+  strictly sorted and unique.
+- Candidate count never exceeds all `n*(n-1)/2` pairs and is strictly smaller on
+  spread-out deterministic data (LCG-generated, fixed seed).
+- `insert`/`update`/`remove`/`clear` keep results consistent with a reference model;
+  moving or removing boxes leaves no stale cell entries.
+
+Current limits: single-threaded, no pair caching, memory proportional to occupied cells,
+and a simple grid tradeoff between dense clusters and cell count. Large objects degrade
+toward brute force by design. The cell count limit, extreme coordinate clamp, and
+closed-extent boundary policy are documented constants/behavior; callers must narrow-test
+candidate pairs and query results with `overlap_aabb2`.
+
 ## Tolerances
 
 Tests and tangent checks use `math.TOLERANCE` (`1e-5` `f32`) via `math.approx_eq` /
@@ -102,7 +158,10 @@ coordinates to a tolerance except for the circle/sphere discriminant tangent cla
   distance, hit point, outward normal, inclusive `max_distance`, deterministic edge ties,
   inside-origin exit semantics, and non-finite input rejection.
 - Deterministic `nearest_hit2` / `nearest_hit3` fold helpers.
-- VM-run tests in `engine/physics/2d/physics2d_tests.blood` and
+- 2D deterministic spatial-grid broadphase (`SpatialGrid2`) with large-object fallback,
+  candidate pair and AABB query APIs.
+- VM-run tests in `engine/physics/2d/physics2d_tests.blood`,
+  `engine/physics/2d/broadphase_tests.blood`, and
   `engine/physics/3d/physics3d_tests.blood`.
 
 ## Deferred
@@ -111,7 +170,8 @@ Not part of this pure-logic slice (tracked in `IMPLEMENTATION_PLAN.md`):
 
 - Collision response, resolution, impulse/friction and dynamic bodies.
 - Triggers, sensors, collision layers/masks and contact events.
-- Broadphase (SAP/BVH/grid) and spatial queries beyond point/ray overlap.
+- 3D broadphase and advanced broadphases (BVH/SAP); spatial queries beyond the 2D grid's
+  candidate-pair/AABB query surface.
 - ECS adapters, collider components, system scheduling and fixed-step physics integration.
 - Continuous collision detection, capsules/convex/mesh shapes, and sweeps.
 - Native compilation and renderer/platform integration (blocked by the missing native

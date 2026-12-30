@@ -1,0 +1,170 @@
+namespace core
+
+/// Explicit application lifecycle phases.
+/// Allowed transitions: Created -> Initialized (all init steps succeed) or Failed (an init
+/// step fails and completed steps are unwound); Initialized -> Running; Initialized or
+/// Running -> Stopped via shutdown; Failed -> Stopped via shutdown (no steps re-run);
+/// Stopped -> Initialized via initialize (explicit restart cycle). Shutdown from Stopped is
+/// an idempotent no-op. Every other transition fails with `INVALID_STATE`.
+@derive(Copy, Eq, Hash, Show)
+pub enum LifecyclePhase {
+    Created,
+    Initialized,
+    Running,
+    Stopped,
+    Failed,
+}
+
+/// Stable uppercase phase name for diagnostics and error messages.
+pub fn LifecyclePhase.as_str(p: LifecyclePhase) -> str {
+    match p {
+        LifecyclePhase.Created => "CREATED",
+        LifecyclePhase.Initialized => "INITIALIZED",
+        LifecyclePhase.Running => "RUNNING",
+        LifecyclePhase.Stopped => "STOPPED",
+        LifecyclePhase.Failed => "FAILED",
+    }
+}
+
+/// Host-provided initialization steps for Lifecycle.initialize and Lifecycle.shutdown.
+/// Implement it on the runtime/composition type that owns the subsystems. Steps are indexed
+/// `0..init_step_count()` in acquisition order; step `i` is shut down only if its
+/// initialization completed, in descending index order. Static trait dispatch keeps this
+/// usable in Blood 0.0.27 without stored capturing closures or dynamic dispatch.
+pub trait LifecycleSteps {
+    /// Number of initialization steps. Shutdown uses the same indices in reverse order.
+    fn init_step_count(s: Self) -> u64
+    /// Runs initialization step `index`. On failure the returned `core.Error` is preserved
+    /// as the first error after completed steps are unwound.
+    fn init_step(mut s: Self, index: u64) -> () fails { Error }
+    /// Releases resources of initialization step `index`. Called only for steps whose
+    /// initialization completed, in descending index order.
+    fn shutdown_step(mut s: Self, index: u64) -> () fails { Error }
+}
+
+/// Application lifecycle state machine with explicit phases and ordered init/shutdown step
+/// unwinding. Pure state: no OS, GPU or global state; the host supplies the steps.
+@derive(Copy, Eq, Show)
+pub struct Lifecycle {
+    phase: LifecyclePhase,
+    completed_steps: u64,
+}
+
+/// Creates a lifecycle in LifecyclePhase.Created with no completed steps.
+pub fn Lifecycle.new() -> Lifecycle {
+    Lifecycle { phase: LifecyclePhase.Created, completed_steps: 0 }
+}
+
+/// Current lifecycle phase.
+pub fn Lifecycle.phase(l: Lifecycle) -> LifecyclePhase {
+    l.phase
+}
+
+/// Number of initialization steps that completed and are pending shutdown (0 unless the
+/// lifecycle is Initialized or Running).
+pub fn Lifecycle.completed_steps(l: Lifecycle) -> u64 {
+    l.completed_steps
+}
+
+/// True when the lifecycle is in LifecyclePhase.Running.
+pub fn Lifecycle.is_running(l: Lifecycle) -> bool {
+    l.phase == LifecyclePhase.Running
+}
+
+fn transition_error(operation: str, current: LifecyclePhase, expected: str, hint: str) -> Error {
+    Error.new(
+        ErrorCode.InvalidState,
+        "${operation} is not allowed in lifecycle phase ${current.as_str()} (expected ${expected})",
+    ).with_suggestion(hint)
+}
+
+/// Runs initialization steps `0..init_step_count()` in ascending order.
+///
+/// Allowed from Created and Stopped (explicit restart cycle); any other phase fails with
+/// `INVALID_STATE` without calling the host. On success the phase becomes Initialized and
+/// `completed_steps` records the step count.
+///
+/// If step `i` fails with error `E`, steps `i-1 ..= 0` are unwound by calling
+/// `shutdown_step` in descending order. Cleanup errors during that unwind are ignored, the
+/// phase becomes Failed, `completed_steps` becomes 0, and `E` is returned unchanged (the
+/// first error is preserved).
+pub fn Lifecycle.initialize<H: LifecycleSteps>(mut l: Lifecycle, mut host: H) -> () fails { Error } {
+    if l.phase != LifecyclePhase.Created && l.phase != LifecyclePhase.Stopped {
+        fail transition_error(
+            "initialize",
+            l.phase,
+            "Created or Stopped",
+            "Call shutdown to stop the current run, then initialize again.",
+        )
+    }
+    let total = host.init_step_count()
+    l.completed_steps = 0
+    let i = 0u64
+    while i < total {
+        let result = try host.init_step(i)
+        if result is .Err(e) {
+            let j = i
+            while j > 0 {
+                j -= 1
+                let _cleanup = try host.shutdown_step(j)
+            }
+            l.phase = LifecyclePhase.Failed
+            l.completed_steps = 0
+            fail e
+        }
+        i += 1
+    }
+    l.completed_steps = total
+    l.phase = LifecyclePhase.Initialized
+    ()
+}
+
+/// Enters the running phase. Allowed only from Initialized; any other phase fails with
+/// `INVALID_STATE` and leaves the lifecycle unchanged.
+pub fn Lifecycle.run(mut l: Lifecycle) -> () fails { Error } {
+    if l.phase != LifecyclePhase.Initialized {
+        fail transition_error(
+            "run",
+            l.phase,
+            "Initialized",
+            "Call initialize first; after shutdown call initialize again before run.",
+        )
+    }
+    l.phase = LifecyclePhase.Running
+}
+
+/// Shuts the lifecycle down and releases completed initialization steps in descending index
+/// order. Idempotent: from Stopped this is a no-op that calls no host steps and succeeds.
+///
+/// Created calls no steps; Failed already unwound in initialize, so shutdown only clears it
+/// to Stopped; Initialized and Running call `shutdown_step` for `completed_steps-1 ..= 0`.
+/// Shutdown is best-effort: if a shutdown step fails, remaining steps still run, the phase
+/// still becomes Stopped with `completed_steps` reset to 0, and the first shutdown error is
+/// returned.
+pub fn Lifecycle.shutdown<H: LifecycleSteps>(mut l: Lifecycle, mut host: H) -> () fails { Error } {
+    if l.phase == LifecyclePhase.Stopped {
+        return ()
+    }
+    if l.phase == LifecyclePhase.Created || l.phase == LifecyclePhase.Failed {
+        l.phase = LifecyclePhase.Stopped
+        l.completed_steps = 0
+        return ()
+    }
+    let first_error: Option<Error> = Option.None
+    let j = l.completed_steps
+    while j > 0 {
+        j -= 1
+        let result = try host.shutdown_step(j)
+        if result is .Err(e) {
+            if first_error.is_none() {
+                first_error = Option.Some(move e)
+            }
+        }
+    }
+    l.completed_steps = 0
+    l.phase = LifecyclePhase.Stopped
+    if first_error is .Some(e) {
+        fail e
+    }
+    ()
+}

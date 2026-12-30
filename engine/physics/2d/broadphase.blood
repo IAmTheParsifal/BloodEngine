@@ -1,0 +1,396 @@
+namespace physics2d
+
+/// Maximum number of grid cells a single AABB may occupy before it is treated as a
+/// large object. Large objects are not inserted into cells and are always paired
+/// against every other object and always returned by `query_aabb`.
+pub const MAX_CELLS_PER_OBJECT: u64 = 256
+
+/// Cell coordinates beyond this magnitude are also treated as large, avoiding
+/// integer-cast overflow for extreme world coordinates.
+const MAX_CELL_COORD: f32 = 1.0e15
+
+/// Unique unordered candidate pair, normalized so `a < b` and sorted by `(a, b)`.
+@derive(Copy, Eq, Show)
+pub struct BroadphasePair2 {
+    pub a: u64,
+    pub b: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct Cell2 {
+    x: i64,
+    y: i64,
+}
+
+struct GridObject2 {
+    id: u64,
+    aabb: Aabb2,
+    large: bool,
+    cells: Vec<Cell2>,
+}
+
+struct CellAssignment {
+    large: bool,
+    cells: Vec<Cell2>,
+}
+
+/// Deterministic 2D spatial-grid broadphase keyed by caller-provided stable ids.
+/// Cell assignment uses closed extents: both `min` and `max` map to
+/// `floor(coord / cell_size)`. Objects spanning more than `MAX_CELLS_PER_OBJECT`
+/// cells (or cells outside the coordinate clamp) become large objects that are
+/// always paired with every other object. `insert`/`update`/`query_aabb` reject
+/// non-finite or inverted (min > max) AABBs.
+pub struct SpatialGrid2 {
+    cell_size: f32,
+    objects: Vec<GridObject2>,
+    index: Map<u64, u64>,
+    buckets: Map<Cell2, Vec<u64>>,
+    large: Vec<u64>,
+}
+
+/// Creates an empty grid. Returns `None` unless `cell_size` is finite and `> 0`.
+pub fn SpatialGrid2.new(cell_size: f32) -> Option<SpatialGrid2> {
+    if !std.f32.is_finite(cell_size) || !(cell_size > 0.0) {
+        return Option.None
+    }
+    let objects: Vec<GridObject2> = Vec.new()
+    let index: Map<u64, u64> = Map.new()
+    let buckets: Map<Cell2, Vec<u64>> = Map.new()
+    let large: Vec<u64> = Vec.new()
+    Option.Some(SpatialGrid2 {
+        cell_size,
+        objects,
+        index,
+        buckets,
+        large,
+    })
+}
+
+fn valid_aabb2(box: Aabb2) -> bool {
+    std.f32.is_finite(box.min.x) && std.f32.is_finite(box.min.y)
+        && std.f32.is_finite(box.max.x) && std.f32.is_finite(box.max.y)
+        && box.min.x <= box.max.x && box.min.y <= box.max.y
+}
+
+fn cell_coord(v: f32, cell_size: f32) -> Option<i64> {
+    let c = std.f32.floor(v / cell_size)
+    if !std.f32.is_finite(c) || c < -MAX_CELL_COORD || c > MAX_CELL_COORD {
+        return Option.None
+    }
+    Option.Some(c.to_i64())
+}
+
+fn assign_cells(box: Aabb2, cell_size: f32) -> CellAssignment {
+    let empty: Vec<Cell2> = Vec.new()
+    let cx0 = match cell_coord(box.min.x, cell_size) {
+        Option.Some(v) => v,
+        Option.None => return CellAssignment { large: true, cells: empty },
+    }
+    let cx1 = match cell_coord(box.max.x, cell_size) {
+        Option.Some(v) => v,
+        Option.None => return CellAssignment { large: true, cells: empty },
+    }
+    let cy0 = match cell_coord(box.min.y, cell_size) {
+        Option.Some(v) => v,
+        Option.None => return CellAssignment { large: true, cells: empty },
+    }
+    let cy1 = match cell_coord(box.max.y, cell_size) {
+        Option.Some(v) => v,
+        Option.None => return CellAssignment { large: true, cells: empty },
+    }
+    let dx = cx1 - cx0 + 1
+    let dy = cy1 - cy0 + 1
+    if dx <= 0 || dy <= 0 {
+        return CellAssignment { large: true, cells: empty }
+    }
+    let dxu = dx.to_u64()
+    let dyu = dy.to_u64()
+    if dxu > MAX_CELLS_PER_OBJECT || dyu > MAX_CELLS_PER_OBJECT
+        || dxu * dyu > MAX_CELLS_PER_OBJECT {
+        return CellAssignment { large: true, cells: empty }
+    }
+    let cells: Vec<Cell2> = Vec.new()
+    let y = cy0
+    while y <= cy1 {
+        let x = cx0
+        while x <= cx1 {
+            cells.push(Cell2 { x, y })
+            x += 1
+        }
+        y += 1
+    }
+    CellAssignment { large: false, cells }
+}
+
+fn bucket_add(mut buckets: Map<Cell2, Vec<u64>>, cell: Cell2, id: u64) {
+    let bucket: Vec<u64> = match buckets.get_cloned(cell) {
+        Option.Some(b) => b,
+        Option.None => Vec.new(),
+    }
+    bucket.push(id)
+    buckets.insert(cell, move bucket)
+}
+
+fn remove_id_vec(mut v: Vec<u64>, id: u64) -> bool {
+    let n = v.len()
+    let i = 0u64
+    while i < n {
+        if v[i] == id {
+            let _ = std.Vec.swap_remove(mut v, i) catch {
+                std.NotFound { .. } => return false,
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bucket_remove(mut buckets: Map<Cell2, Vec<u64>>, cell: Cell2, id: u64) {
+    let bucket: Vec<u64> = match buckets.get_cloned(cell) {
+        Option.Some(b) => b,
+        Option.None => return,
+    }
+    if !remove_id_vec(mut bucket, id) {
+        return
+    }
+    if bucket.is_empty() {
+        let _ = buckets.remove(cell)
+    } else {
+        buckets.insert(cell, move bucket)
+    }
+}
+
+/// Inserts a new object. Returns `true` on success. Returns `false` (leaving the
+/// grid unchanged) for an invalid AABB or an id already present; use `update` to
+/// replace an existing id's AABB.
+pub fn SpatialGrid2.insert(mut grid: SpatialGrid2, id: u64, aabb: Aabb2) -> bool {
+    if !valid_aabb2(aabb) || grid.index.contains(id) {
+        return false
+    }
+    let assignment = assign_cells(aabb, grid.cell_size)
+    if assignment.large {
+        grid.large.push(id)
+    } else {
+        let i = 0u64
+        while i < assignment.cells.len() {
+            bucket_add(mut grid.buckets, assignment.cells[i], id)
+            i += 1
+        }
+    }
+    let idx = grid.objects.len()
+    grid.objects.push(GridObject2 {
+        id,
+        aabb,
+        large: assignment.large,
+        cells: assignment.cells,
+    })
+    grid.index.insert(id, idx)
+    true
+}
+
+/// Replaces the AABB of an existing id and moves it between cells/large list.
+/// Returns `false` (leaving the grid unchanged) for an invalid AABB or unknown id.
+pub fn SpatialGrid2.update(mut grid: SpatialGrid2, id: u64, aabb: Aabb2) -> bool {
+    if !valid_aabb2(aabb) {
+        return false
+    }
+    let idx = match grid.index.lookup(id) {
+        Option.Some(i) => i,
+        Option.None => return false,
+    }
+    if grid.objects[idx].large {
+        let _ = remove_id_vec(mut grid.large, id)
+    } else {
+        let old_cells: Vec<Cell2> = grid.objects[idx].cells.clone()
+        let i = 0u64
+        while i < old_cells.len() {
+            bucket_remove(mut grid.buckets, old_cells[i], id)
+            i += 1
+        }
+    }
+    let assignment = assign_cells(aabb, grid.cell_size)
+    if assignment.large {
+        grid.large.push(id)
+    } else {
+        let i = 0u64
+        while i < assignment.cells.len() {
+            bucket_add(mut grid.buckets, assignment.cells[i], id)
+            i += 1
+        }
+    }
+    grid.objects[idx].aabb = aabb
+    grid.objects[idx].large = assignment.large
+    grid.objects[idx].cells = assignment.cells
+    true
+}
+
+/// Removes an object. Returns `true` if it was present.
+pub fn SpatialGrid2.remove(mut grid: SpatialGrid2, id: u64) -> bool {
+    let idx = match grid.index.remove(id) {
+        Option.Some(i) => i,
+        Option.None => return false,
+    }
+    if grid.objects[idx].large {
+        let _ = remove_id_vec(mut grid.large, id)
+    } else {
+        let old_cells: Vec<Cell2> = grid.objects[idx].cells.clone()
+        let i = 0u64
+        while i < old_cells.len() {
+            bucket_remove(mut grid.buckets, old_cells[i], id)
+            i += 1
+        }
+    }
+    let removed = std.Vec.swap_remove(mut grid.objects, idx) catch {
+        std.NotFound { .. } => return false,
+    }
+    let _ = removed
+    if idx < grid.objects.len() {
+        let moved_id = grid.objects[idx].id
+        grid.index.insert(moved_id, idx)
+    }
+    true
+}
+
+pub fn SpatialGrid2.contains(grid: SpatialGrid2, id: u64) -> bool {
+    grid.index.contains(id)
+}
+
+pub fn SpatialGrid2.len(grid: SpatialGrid2) -> u64 {
+    grid.objects.len()
+}
+
+pub fn SpatialGrid2.clear(mut grid: SpatialGrid2) {
+    grid.objects.clear()
+    grid.index.clear()
+    grid.buckets.clear()
+    grid.large.clear()
+}
+
+fn pair_order(x: BroadphasePair2, y: BroadphasePair2) -> std.Ordering {
+    if x.a < y.a {
+        return std.Ordering.Less
+    }
+    if x.a > y.a {
+        return std.Ordering.Greater
+    }
+    if x.b < y.b {
+        return std.Ordering.Less
+    }
+    if x.b > y.b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+fn push_pair(mut pairs: Vec<BroadphasePair2>, x: u64, y: u64) {
+    if x == y {
+        return
+    }
+    if x < y {
+        pairs.push(BroadphasePair2 { a: x, b: y })
+    } else {
+        pairs.push(BroadphasePair2 { a: y, b: x })
+    }
+}
+
+/// Returns all unique unordered candidate pairs as normalized `(min_id, max_id)`
+/// pairs sorted ascending by `(a, b)`. The set is a superset of all AABBs that
+/// overlap under `overlap_aabb2`: objects sharing any cell are paired, and every
+/// large object is paired with every other object. Callers narrow-test pairs with
+/// `overlap_aabb2`.
+pub fn SpatialGrid2.candidate_pairs(grid: SpatialGrid2) -> Vec<BroadphasePair2> {
+    let pairs: Vec<BroadphasePair2> = Vec.new()
+    let keys: Vec<Cell2> = grid.buckets.keys_view().to_vec()
+    let ki = 0u64
+    while ki < keys.len() {
+        let bucket: Vec<u64> = match grid.buckets.get_cloned(keys[ki]) {
+            Option.Some(b) => b,
+            Option.None => Vec.new(),
+        }
+        let i = 0u64
+        while i < bucket.len() {
+            let j = i + 1
+            while j < bucket.len() {
+                push_pair(mut pairs, bucket[i], bucket[j])
+                j += 1
+            }
+            i += 1
+        }
+        ki += 1
+    }
+    let li = 0u64
+    while li < grid.large.len() {
+        let large_id = grid.large[li]
+        let oi = 0u64
+        while oi < grid.objects.len() {
+            let other = grid.objects[oi].id
+            if other != large_id {
+                push_pair(mut pairs, large_id, other)
+            }
+            oi += 1
+        }
+        li += 1
+    }
+    pairs.sort_by {
+        (x: BroadphasePair2, y: BroadphasePair2) -> std.Ordering => pair_order(x, y)
+    }
+    let unique: Vec<BroadphasePair2> = Vec.new()
+    let i = 0u64
+    while i < pairs.len() {
+        if i == 0 || pairs[i].a != pairs[i - 1].a || pairs[i].b != pairs[i - 1].b {
+            unique.push(pairs[i])
+        }
+        i += 1
+    }
+    unique
+}
+
+/// Returns sorted unique ids whose grid cells intersect the cells covered by
+/// `query`. All large objects and all objects in cells touched by `query` are
+/// returned (a superset of AABBs overlapping `query`); if `query` itself spans
+/// too many cells it returns every object id. Callers narrow-test with
+/// `overlap_aabb2`. Returns an empty list for an invalid AABB.
+pub fn SpatialGrid2.query_aabb(grid: SpatialGrid2, query: Aabb2) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.new()
+    if !valid_aabb2(query) {
+        return ids
+    }
+    let assignment = assign_cells(query, grid.cell_size)
+    if assignment.large {
+        let i = 0u64
+        while i < grid.objects.len() {
+            ids.push(grid.objects[i].id)
+            i += 1
+        }
+    } else {
+        let i = 0u64
+        while i < assignment.cells.len() {
+            let bucket: Vec<u64> = match grid.buckets.get_cloned(assignment.cells[i]) {
+                Option.Some(b) => b,
+                Option.None => Vec.new(),
+            }
+            let j = 0u64
+            while j < bucket.len() {
+                ids.push(bucket[j])
+                j += 1
+            }
+            i += 1
+        }
+        let li = 0u64
+        while li < grid.large.len() {
+            ids.push(grid.large[li])
+            li += 1
+        }
+    }
+    ids.sort()
+    let unique: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < ids.len() {
+        if i == 0 || ids[i] != ids[i - 1] {
+            unique.push(ids[i])
+        }
+        i += 1
+    }
+    unique
+}

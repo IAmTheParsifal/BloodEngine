@@ -8,6 +8,8 @@ Workspace {
         "engine/physics/3d",
         "tools/cli",
         "engine/renderer/api",
+        "engine/renderer/2d",
+        "engine/renderer/3d",
     ]
     toolchain: "0.0.27"
 }

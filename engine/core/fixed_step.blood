@@ -1,0 +1,218 @@
+namespace core
+
+/// Default fixed simulation rate in hertz (60 Hz, approved in m0_spike_contract section 7).
+pub const DEFAULT_FIXED_HZ: u32 = 60
+
+/// Default maximum frame delta in seconds before clamping (0.25 s).
+pub const DEFAULT_MAX_FRAME_DELTA_SECONDS: f64 = 0.25
+
+/// Default maximum number of fixed steps executed for one frame (8).
+pub const DEFAULT_MAX_CATCH_UP: u32 = 8
+
+/// Upper bound accepted for the fixed rate in FixedStep.new (guards accumulator overflow).
+pub const MAX_FIXED_HZ: u32 = 100_000
+
+/// Upper bound accepted for the frame-delta clamp in FixedStep.new (guards overflow).
+pub const MAX_FRAME_DELTA_LIMIT_SECONDS: f64 = 60.0
+
+/// Outcome of one FixedStep.advance call: how many fixed steps to run this frame plus
+/// bounded-catch-up diagnostics. `fixed_dt_seconds` is `1.0 / hz`.
+@derive(Copy)
+pub struct StepResult {
+    /// Fixed steps to execute for this frame (0..=max_catch_up).
+    pub steps: u32,
+    /// Fixed timestep in seconds (`1.0 / hz`) to pass to fixed-step systems.
+    pub fixed_dt_seconds: f64,
+    /// Fractional accumulator remainder after this frame, less than one fixed step
+    /// (truncated to whole nanoseconds for reporting).
+    pub accumulator: Duration,
+    /// Full fixed steps discarded this frame because they exceeded the catch-up bound.
+    pub dropped_steps: u32,
+    /// Wall time corresponding to `dropped_steps` (floor whole nanoseconds).
+    pub dropped_time: Duration,
+    /// True when the raw frame delta exceeded the configured clamp and was capped.
+    pub clamped: bool,
+    /// True when the raw frame delta was negative or non-finite and treated as zero.
+    pub invalid_delta: bool,
+    /// True when this frame hit `max_catch_up` and discarded excess fixed steps.
+    pub catch_up_limited: bool,
+}
+
+/// Deterministic fixed-step accumulator with bounded catch-up.
+///
+/// Time is accumulated exactly in integer units of `1 / (hz * NANOS_PER_SECOND)` seconds
+/// (one wall-time nanosecond adds `hz` units; one fixed step is `NANOS_PER_SECOND` units),
+/// so fractional frame deltas carry across frames without binary-float drift. Frame deltas
+/// enter as `f64` seconds, are sanitized and clamped, then rounded once to the nearest
+/// nanosecond before integer accumulation.
+///
+/// Per-frame policy (approved in `docs/contracts/m0_spike_contract.md` section 7):
+/// - non-finite or negative frame deltas are treated as `0` (`invalid_delta`);
+/// - frame deltas above `max_frame_delta_seconds` are clamped (`clamped`);
+/// - at most `max_catch_up` fixed steps are reported per frame;
+/// - fixed steps due beyond `max_catch_up` are dropped and recorded in the cumulative
+///   diagnostic counters (`dropped_steps`, `dropped_time`); the fractional remainder below
+///   one fixed step is preserved for the next frame.
+///
+/// The scheduler never loops unboundedly, never reads a clock and owns no host resources;
+/// the caller runs the `steps` reported by `StepResult.steps`.
+pub struct FixedStep {
+    hz: u32,
+    max_frame_delta_seconds: f64,
+    max_catch_up: u32,
+    fixed_dt_seconds: f64,
+    accumulator: i64,
+    total_frames: u64,
+    total_steps: u64,
+    total_dropped_steps: u64,
+    total_dropped_nanos: u64,
+    total_clamped_frames: u64,
+    total_invalid_deltas: u64,
+}
+
+/// Creates a fixed-step scheduler with the approved defaults: 60 Hz, 0.25 s max frame
+/// delta, at most 8 catch-up steps per frame.
+pub fn FixedStep.with_defaults() -> FixedStep {
+    FixedStep {
+        hz: DEFAULT_FIXED_HZ,
+        max_frame_delta_seconds: DEFAULT_MAX_FRAME_DELTA_SECONDS,
+        max_catch_up: DEFAULT_MAX_CATCH_UP,
+        fixed_dt_seconds: 1.0 / DEFAULT_FIXED_HZ.to_f64(),
+        accumulator: 0,
+        total_frames: 0,
+        total_steps: 0,
+        total_dropped_steps: 0,
+        total_dropped_nanos: 0,
+        total_clamped_frames: 0,
+        total_invalid_deltas: 0,
+    }
+}
+
+/// Creates a validated fixed-step scheduler. Fails with `INVALID_ARGUMENT` (field context
+/// naming the offending parameter) when `hz` is 0 or above `MAX_FIXED_HZ`, when
+/// `max_frame_delta_seconds` is non-finite, not positive or above
+/// `MAX_FRAME_DELTA_LIMIT_SECONDS`, or when `max_catch_up` is 0.
+pub fn FixedStep.new(hz: u32, max_frame_delta_seconds: f64, max_catch_up: u32) -> FixedStep fails { Error } {
+    if hz == 0 {
+        fail Error.invalid_argument("fixed rate must be at least 1 Hz").with_field("hz")
+    }
+    if hz > MAX_FIXED_HZ {
+        fail Error.invalid_argument("fixed rate must not exceed ${MAX_FIXED_HZ} Hz").with_field("hz")
+    }
+    if !std.f64.is_finite(max_frame_delta_seconds) || !(max_frame_delta_seconds > 0.0) {
+        fail Error.invalid_argument("max frame delta must be a finite positive number of seconds")
+            .with_field("max_frame_delta_seconds")
+    }
+    if max_frame_delta_seconds > MAX_FRAME_DELTA_LIMIT_SECONDS {
+        fail Error.invalid_argument("max frame delta must not exceed ${MAX_FRAME_DELTA_LIMIT_SECONDS} seconds")
+            .with_field("max_frame_delta_seconds")
+    }
+    if max_catch_up == 0 {
+        fail Error.invalid_argument("max catch-up steps must be at least 1").with_field("max_catch_up")
+    }
+    let s = FixedStep.with_defaults()
+    s.hz = hz
+    s.max_frame_delta_seconds = max_frame_delta_seconds
+    s.max_catch_up = max_catch_up
+    s.fixed_dt_seconds = 1.0 / hz.to_f64()
+    s
+}
+
+/// Configured fixed rate in hertz.
+pub fn FixedStep.hz(s: FixedStep) -> u32 {
+    s.hz
+}
+
+/// Fixed timestep in seconds (`1.0 / hz`).
+pub fn FixedStep.fixed_dt_seconds(s: FixedStep) -> f64 {
+    s.fixed_dt_seconds
+}
+
+/// Configured maximum frame delta in seconds.
+pub fn FixedStep.max_frame_delta_seconds(s: FixedStep) -> f64 {
+    s.max_frame_delta_seconds
+}
+
+/// Configured maximum fixed steps per frame.
+pub fn FixedStep.max_catch_up(s: FixedStep) -> u32 {
+    s.max_catch_up
+}
+
+/// Current fractional accumulator remainder (truncated to whole nanoseconds).
+pub fn FixedStep.accumulator(s: FixedStep) -> Duration {
+    Duration.from_nanos(s.accumulator / s.hz.to_i64())
+}
+
+/// Total frames advanced, including sanitized and clamped frames.
+pub fn FixedStep.total_frames(s: FixedStep) -> u64 {
+    s.total_frames
+}
+
+/// Total fixed steps reported across all frames.
+pub fn FixedStep.total_steps(s: FixedStep) -> u64 {
+    s.total_steps
+}
+
+/// Cumulative fixed steps dropped by the catch-up bound.
+pub fn FixedStep.dropped_steps(s: FixedStep) -> u64 {
+    s.total_dropped_steps
+}
+
+/// Cumulative wall time discarded by the catch-up bound.
+pub fn FixedStep.dropped_time(s: FixedStep) -> Duration {
+    Duration.from_nanos(s.total_dropped_nanos.to_i64())
+}
+
+/// Count of frames whose delta exceeded the clamp.
+pub fn FixedStep.clamped_frames(s: FixedStep) -> u64 {
+    s.total_clamped_frames
+}
+
+/// Count of frames whose delta was negative or non-finite and treated as zero.
+pub fn FixedStep.invalid_deltas(s: FixedStep) -> u64 {
+    s.total_invalid_deltas
+}
+
+/// Advances the accumulator by one frame delta in seconds and returns the steps due.
+/// Non-finite or negative deltas count as zero; deltas above the clamp are capped; at most
+/// `max_catch_up` steps are returned and full excess steps are dropped and counted.
+pub fn FixedStep.advance(mut s: FixedStep, frame_delta_seconds: f64) -> StepResult {
+    s.total_frames += 1
+    let invalid = !std.f64.is_finite(frame_delta_seconds) || frame_delta_seconds < 0.0
+    let clamped = !invalid && frame_delta_seconds > s.max_frame_delta_seconds
+    let seconds = if invalid {
+        0.0
+    } else if clamped {
+        s.max_frame_delta_seconds
+    } else {
+        frame_delta_seconds
+    }
+    if invalid {
+        s.total_invalid_deltas += 1
+    }
+    if clamped {
+        s.total_clamped_frames += 1
+    }
+    let nanos = std.f64.to_i64(std.f64.round(seconds * NANOS_PER_SECOND.to_f64()))
+    let hz_i = s.hz.to_i64()
+    s.accumulator += nanos * hz_i
+    let due = s.accumulator / NANOS_PER_SECOND
+    let limit = s.max_catch_up.to_i64()
+    let allowed = if due < limit { due } else { limit }
+    let dropped = due - allowed
+    s.accumulator -= due * NANOS_PER_SECOND
+    let dropped_nanos = dropped * NANOS_PER_SECOND / hz_i
+    s.total_steps += allowed.to_u64()
+    s.total_dropped_steps += dropped.to_u64()
+    s.total_dropped_nanos += dropped_nanos.to_u64()
+    StepResult {
+        steps: allowed.to_u32(),
+        fixed_dt_seconds: s.fixed_dt_seconds,
+        accumulator: Duration.from_nanos(s.accumulator / hz_i),
+        dropped_steps: dropped.to_u32(),
+        dropped_time: Duration.from_nanos(dropped_nanos),
+        clamped,
+        invalid_delta: invalid,
+        catch_up_limited: dropped > 0,
+    }
+}

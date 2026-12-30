@@ -1,0 +1,269 @@
+namespace core
+
+struct TestHost {
+    pub calls: Vec<str>,
+    pub steps: u64,
+    pub fail_init_at: i64,
+    pub fail_shutdown_a: i64,
+    pub fail_shutdown_b: i64,
+}
+
+fn TestHost.new(steps: u64) -> TestHost {
+    let calls: Vec<str> = Vec.new()
+    TestHost { calls, steps, fail_init_at: -1, fail_shutdown_a: -1, fail_shutdown_b: -1 }
+}
+
+impl LifecycleSteps for TestHost {
+    fn init_step_count(s: TestHost) -> u64 {
+        s.steps
+    }
+
+    fn init_step(mut s: TestHost, index: u64) -> () fails { Error } {
+        s.calls.push("init:${index}")
+        if index.to_i64() == s.fail_init_at {
+            fail Error.new(ErrorCode.InvalidState, "init failed")
+                .with_field("test_step")
+                .with_suggestion("repair the step")
+        }
+        ()
+    }
+
+    fn shutdown_step(mut s: TestHost, index: u64) -> () fails { Error } {
+        s.calls.push("shutdown:${index}")
+        if index.to_i64() == s.fail_shutdown_a || index.to_i64() == s.fail_shutdown_b {
+            fail Error.new(ErrorCode.InvalidArgument, "shutdown failed at ${index}")
+        }
+        ()
+    }
+}
+
+fn calls_of(host: TestHost) -> str {
+    std.text.join(host.calls, ",")
+}
+
+test "lifecycle phases follow created, initialized, running, stopped" {
+    let l = Lifecycle.new()
+    assert l.phase() == LifecyclePhase.Created
+    assert !l.is_running()
+    assert l.completed_steps() == 0
+    assert LifecyclePhase.Created.as_str() == "CREATED"
+    assert LifecyclePhase.Initialized.as_str() == "INITIALIZED"
+    assert LifecyclePhase.Running.as_str() == "RUNNING"
+    assert LifecyclePhase.Stopped.as_str() == "STOPPED"
+    assert LifecyclePhase.Failed.as_str() == "FAILED"
+
+    let host = TestHost.new(3)
+    l.initialize(mut host)?
+    assert l.phase() == LifecyclePhase.Initialized
+    assert !l.is_running()
+    assert l.completed_steps() == 3
+    assert calls_of(host) == "init:0,init:1,init:2"
+
+    l.run()?
+    assert l.phase() == LifecyclePhase.Running
+    assert l.is_running()
+    assert l.completed_steps() == 3
+
+    l.shutdown(mut host)?
+    assert l.phase() == LifecyclePhase.Stopped
+    assert !l.is_running()
+    assert l.completed_steps() == 0
+    assert calls_of(host) == "init:0,init:1,init:2,shutdown:2,shutdown:1,shutdown:0"
+}
+
+test "lifecycle rejects invalid transitions with INVALID_STATE" {
+    // run before initialize
+    let l = Lifecycle.new()
+    let empty = TestHost.new(2)
+    let early_run = try l.run()
+    assert early_run.is_err()
+    if early_run is .Err(e) {
+        assert e.code == ErrorCode.InvalidState
+        assert e.message.contains("run")
+        assert e.message.contains("CREATED")
+        assert e.message.contains("Initialized")
+        assert e.suggestion.is_some()
+    }
+    assert l.phase() == LifecyclePhase.Created
+    assert empty.calls.len() == 0
+
+    // initialize twice
+    let host = TestHost.new(2)
+    l.initialize(mut host)?
+    assert l.phase() == LifecyclePhase.Initialized
+    let second_init = try l.initialize(mut host)
+    assert second_init.is_err()
+    if second_init is .Err(e) {
+        assert e.code == ErrorCode.InvalidState
+        assert e.message.contains("INITIALIZED")
+        assert e.message.contains("Created or Stopped")
+    }
+    assert l.phase() == LifecyclePhase.Initialized
+    assert l.completed_steps() == 2
+    assert calls_of(host) == "init:0,init:1"
+
+    // run twice and initialize while running
+    l.run()?
+    let second_run = try l.run()
+    assert second_run.is_err()
+    if second_run is .Err(e) {
+        assert e.code == ErrorCode.InvalidState
+        assert e.message.contains("RUNNING")
+    }
+    let init_running = try l.initialize(mut host)
+    assert init_running.is_err()
+    if init_running is .Err(e) {
+        assert e.code == ErrorCode.InvalidState
+        assert e.message.contains("RUNNING")
+    }
+    assert l.phase() == LifecyclePhase.Running
+    assert calls_of(host) == "init:0,init:1"
+
+    // run after shutdown
+    l.shutdown(mut host)?
+    assert l.phase() == LifecyclePhase.Stopped
+    let stopped_run = try l.run()
+    assert stopped_run.is_err()
+    if stopped_run is .Err(e) {
+        assert e.code == ErrorCode.InvalidState
+        assert e.message.contains("STOPPED")
+    }
+    assert l.phase() == LifecyclePhase.Stopped
+
+    // failed phase must be shut down before re-initializing
+    let failing = Lifecycle.new()
+    let bad_host = TestHost.new(3)
+    bad_host.fail_init_at = 1
+    let failed = try failing.initialize(mut bad_host)
+    assert failed.is_err()
+    assert failing.phase() == LifecyclePhase.Failed
+    assert failing.completed_steps() == 0
+    let calls_before = bad_host.calls.len()
+    let init_failed = try failing.initialize(mut bad_host)
+    assert init_failed.is_err()
+    if init_failed is .Err(e) {
+        assert e.code == ErrorCode.InvalidState
+        assert e.message.contains("FAILED")
+    }
+    assert failing.phase() == LifecyclePhase.Failed
+    assert bad_host.calls.len() == calls_before
+    failing.shutdown(mut bad_host)?
+    assert failing.phase() == LifecyclePhase.Stopped
+    assert bad_host.calls.len() == calls_before
+}
+
+test "shutdown from created is a no-op and idempotent" {
+    let l = Lifecycle.new()
+    let host = TestHost.new(3)
+    l.shutdown(mut host)?
+    assert l.phase() == LifecyclePhase.Stopped
+    assert l.completed_steps() == 0
+    assert host.calls.len() == 0
+
+    l.shutdown(mut host)?
+    assert l.phase() == LifecyclePhase.Stopped
+    assert host.calls.len() == 0
+}
+
+test "init failure unwinds completed steps in reverse and preserves the first error" {
+    let l = Lifecycle.new()
+    let host = TestHost.new(5)
+    host.fail_init_at = 3
+    host.fail_shutdown_a = 1
+
+    let expected = Error.new(ErrorCode.InvalidState, "init failed")
+        .with_field("test_step")
+        .with_suggestion("repair the step")
+
+    let result = try l.initialize(mut host)
+    assert result.is_err()
+    if result is .Err(e) {
+        assert e == expected
+        assert e.code == ErrorCode.InvalidState
+        assert e.message == "init failed"
+        assert e.context.field is .Some("test_step")
+    }
+    assert l.phase() == LifecyclePhase.Failed
+    assert l.completed_steps() == 0
+    assert calls_of(host) == "init:0,init:1,init:2,init:3,shutdown:2,shutdown:1,shutdown:0"
+
+    // Failed -> shutdown clears the phase without re-running any step.
+    let calls_before = host.calls.len()
+    l.shutdown(mut host)?
+    assert l.phase() == LifecyclePhase.Stopped
+    assert host.calls.len() == calls_before
+
+    // Restart from Stopped works once the failing step is fixed.
+    host.fail_init_at = -1
+    l.initialize(mut host)?
+    assert l.phase() == LifecyclePhase.Initialized
+    assert l.completed_steps() == 5
+}
+
+test "init failure at step zero unwinds nothing" {
+    let l = Lifecycle.new()
+    let host = TestHost.new(2)
+    host.fail_init_at = 0
+    let result = try l.initialize(mut host)
+    assert result.is_err()
+    if result is .Err(e) {
+        assert e.code == ErrorCode.InvalidState
+        assert e.message == "init failed"
+    }
+    assert l.phase() == LifecyclePhase.Failed
+    assert l.completed_steps() == 0
+    assert calls_of(host) == "init:0"
+}
+
+test "shutdown unwinds in reverse, is best-effort and returns the first error" {
+    let l = Lifecycle.new()
+    let host = TestHost.new(4)
+    l.initialize(mut host)?
+    l.run()?
+    host.fail_shutdown_a = 3
+    host.fail_shutdown_b = 1
+
+    let result = try l.shutdown(mut host)
+    assert result.is_err()
+    if result is .Err(e) {
+        assert e.code == ErrorCode.InvalidArgument
+        assert e.message == "shutdown failed at 3"
+    }
+    assert l.phase() == LifecyclePhase.Stopped
+    assert l.completed_steps() == 0
+    assert calls_of(host) == "init:0,init:1,init:2,init:3,shutdown:3,shutdown:2,shutdown:1,shutdown:0"
+
+    // Second shutdown is an idempotent no-op.
+    l.shutdown(mut host)?
+    assert l.phase() == LifecyclePhase.Stopped
+    assert calls_of(host) == "init:0,init:1,init:2,init:3,shutdown:3,shutdown:2,shutdown:1,shutdown:0"
+}
+
+test "shutdown from initialized and repeated init/shutdown cycles" {
+    let l = Lifecycle.new()
+    let host = TestHost.new(2)
+    l.initialize(mut host)?
+    l.shutdown(mut host)?
+    assert l.phase() == LifecyclePhase.Stopped
+    assert calls_of(host) == "init:0,init:1,shutdown:1,shutdown:0"
+
+    l.initialize(mut host)?
+    assert l.phase() == LifecyclePhase.Initialized
+    l.run()?
+    l.shutdown(mut host)?
+    assert l.phase() == LifecyclePhase.Stopped
+    assert calls_of(host)
+        == "init:0,init:1,shutdown:1,shutdown:0,init:0,init:1,shutdown:1,shutdown:0"
+
+    // Zero-step host initializes, runs and shuts down cleanly.
+    let empty = Lifecycle.new()
+    let no_steps = TestHost.new(0)
+    empty.initialize(mut no_steps)?
+    assert empty.phase() == LifecyclePhase.Initialized
+    assert empty.completed_steps() == 0
+    empty.run()?
+    assert empty.is_running()
+    empty.shutdown(mut no_steps)?
+    assert empty.phase() == LifecyclePhase.Stopped
+    assert no_steps.calls.len() == 0
+}

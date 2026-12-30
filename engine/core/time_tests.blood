@@ -1,0 +1,103 @@
+namespace core
+
+fn duration_error(seconds: f64) -> Error {
+    try {
+        let _d = Duration.from_seconds_f64(seconds)?
+        Error.new(ErrorCode.NotFound, "expected failure did not happen")
+    } catch { e => e }
+}
+
+test "duration converts between integer nanoseconds and seconds" {
+    let zero = Duration.zero()
+    assert zero.nanos() == 0
+    assert zero.as_seconds_f64() == 0.0
+    assert zero.is_zero()
+    assert !zero.is_negative()
+
+    let quarter = Duration.from_seconds_f64(0.25)?
+    assert quarter.nanos() == 250_000_000
+    assert quarter.as_seconds_f64() == 0.25
+    assert !quarter.is_zero()
+    assert !quarter.is_negative()
+
+    let negative = Duration.from_seconds_f64(-0.5)?
+    assert negative.nanos() == -500_000_000
+    assert negative.as_seconds_f64() == -0.5
+    assert negative.is_negative()
+    assert !negative.is_zero()
+
+    let raw = Duration.from_nanos(-3)
+    assert raw.nanos() == -3
+    assert raw.is_negative()
+
+    let second = Duration.from_nanos(NANOS_PER_SECOND)
+    assert second.as_seconds_f64() == 1.0
+    assert Duration.from_nanos(0).is_zero()
+}
+
+test "duration rejects non-finite and out-of-range seconds" {
+    let nan = duration_error(std.f64.NAN)
+    assert nan.code == ErrorCode.InvalidArgument
+    assert nan.message.len() > 0
+
+    let inf = duration_error(std.f64.INFINITY)
+    assert inf.code == ErrorCode.InvalidArgument
+
+    let neg_inf = duration_error(std.f64.NEG_INFINITY)
+    assert neg_inf.code == ErrorCode.InvalidArgument
+
+    let huge = duration_error(MAX_DURATION_SECONDS + 1.0)
+    assert huge.code == ErrorCode.InvalidArgument
+
+    let huge_negative = duration_error(-(MAX_DURATION_SECONDS + 1.0))
+    assert huge_negative.code == ErrorCode.InvalidArgument
+
+    let limit = Duration.from_seconds_f64(MAX_DURATION_SECONDS)?
+    assert limit.nanos() > 0
+}
+
+test "clock starts at zero and advances with injected deltas" {
+    let clock = Clock.new()
+    assert clock.elapsed().is_zero()
+    assert clock.elapsed().nanos() == 0
+
+    let still_zero = clock.advance(Duration.zero())?
+    assert still_zero.is_zero()
+
+    let after_first = clock.advance(Duration.from_nanos(250_000_000))?
+    assert after_first.nanos() == 250_000_000
+    assert clock.elapsed().nanos() == 250_000_000
+
+    let after_second = clock.advance(Duration.from_seconds_f64(0.5)?)?
+    assert after_second.nanos() == 750_000_000
+    assert clock.elapsed().nanos() == 750_000_000
+    assert clock.elapsed().as_seconds_f64() == 0.75
+}
+
+test "clock rejects negative deltas without mutating elapsed time" {
+    let clock = Clock.new()
+    let _after = clock.advance(Duration.from_seconds_f64(0.5)?)?
+
+    let result = try clock.advance(Duration.from_nanos(-1))
+    assert result.is_err()
+    if result is .Err(e) {
+        assert e.code == ErrorCode.InvalidArgument
+        assert e.message.contains("non-negative")
+        assert e.suggestion is .Some("Sanitize the time sample before advancing the clock; negative deltas are rejected.")
+    }
+    assert clock.elapsed().nanos() == 500_000_000
+}
+
+test "clock guards 64-bit nanosecond overflow" {
+    let clock = Clock.new()
+    let _maxed = clock.advance(Duration.from_nanos(std.i64.MAX))?
+    assert clock.elapsed().nanos() == std.i64.MAX
+
+    let result = try clock.advance(Duration.from_nanos(1))
+    assert result.is_err()
+    if result is .Err(e) {
+        assert e.code == ErrorCode.InvalidArgument
+        assert e.message.contains("overflow")
+    }
+    assert clock.elapsed().nanos() == std.i64.MAX
+}

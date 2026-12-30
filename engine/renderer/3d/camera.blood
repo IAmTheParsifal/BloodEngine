@@ -1,0 +1,207 @@
+namespace render_3d
+
+/// Default vertical field of view: 60 degrees in radians (1.0471976).
+pub const DEFAULT_FOV_Y: f32 = 1.0471976
+
+/// 3D perspective camera (right-handed, +Y up, +X right; ADR 0004).
+///
+/// - `position` is the camera eye in world space.
+/// - `rotation` is a quaternion (x, y, z, w; w scalar) from camera space to world space.
+///   Identity looks along -Z with +Y up; the quaternion is normalized when used and a
+///   zero-length rotation is rejected.
+/// - `fov_y` is the vertical field of view in radians, strictly inside (0, pi).
+/// - `near` > 0 and `far` > `near` are view-space distances along the view direction
+///   (-Z). Engine depth is in [0, 1]: view-space `z = -near` maps to 0 and `z = -far`
+///   maps to 1, with `w_clip = -z_view`.
+///
+/// View space: camera at the origin looking along -Z, +X right, +Y up.
+@derive(Copy, Show)
+pub struct Camera3D {
+    pub position: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    pub rotation: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    pub fov_y: f32 = 1.0471976,
+    pub near: f32 = 0.1,
+    pub far: f32 = 1000.0,
+}
+
+fn camera_error(field: str, message: str) -> core.Error {
+    core.Error.invalid_argument(message).with_field(field)
+}
+
+fn validate_camera(c: Camera3D) -> () fails { core.Error } {
+    if !std.f32.is_finite(c.position.x) || !std.f32.is_finite(c.position.y) || !std.f32.is_finite(c.position.z) {
+        fail camera_error("position", "camera position must be finite")
+    }
+    if !std.f32.is_finite(c.rotation.x) || !std.f32.is_finite(c.rotation.y)
+        || !std.f32.is_finite(c.rotation.z) || !std.f32.is_finite(c.rotation.w) {
+        fail camera_error("rotation", "camera rotation must be finite")
+    }
+    if math.Quat.length_squared(c.rotation) == 0.0 {
+        fail camera_error("rotation", "camera rotation quaternion must be non-zero")
+    }
+    if !std.f32.is_finite(c.fov_y) || c.fov_y <= 0.0 || c.fov_y >= std.f32.PI {
+        fail camera_error("fov_y", "camera fov_y must be finite and in (0, pi) radians")
+    }
+    if !std.f32.is_finite(c.near) || c.near <= 0.0 {
+        fail camera_error("near", "camera near must be finite and greater than zero")
+    }
+    if !std.f32.is_finite(c.far) {
+        fail camera_error("far", "camera far must be finite")
+    }
+    if c.far <= c.near {
+        fail camera_error("far", "camera far must be greater than near")
+    }
+    ()
+}
+
+fn validate_aspect(aspect: f32) -> () fails { core.Error } {
+    if !std.f32.is_finite(aspect) || aspect <= 0.0 {
+        fail camera_error("aspect", "viewport aspect must be finite and greater than zero")
+    }
+    ()
+}
+
+fn viewport_aspect(viewport_width: u32, viewport_height: u32) -> f32 fails { core.Error } {
+    if viewport_width == 0 {
+        fail camera_error("viewport_width", "viewport width must be non-zero")
+    }
+    if viewport_height == 0 {
+        fail camera_error("viewport_height", "viewport height must be non-zero")
+    }
+    viewport_width.to_f32() / viewport_height.to_f32()
+}
+
+/// Rotation quaternion for an orthonormal camera basis given in world space:
+/// columns are `right`, `up`, and `-forward` (camera local +X, +Y, +Z axes).
+fn quat_from_basis(right: math.Vec3, up: math.Vec3, forward: math.Vec3) -> math.Quat {
+    let m00 = right.x
+    let m10 = right.y
+    let m20 = right.z
+    let m01 = up.x
+    let m11 = up.y
+    let m21 = up.z
+    let m02 = 0.0 - forward.x
+    let m12 = 0.0 - forward.y
+    let m22 = 0.0 - forward.z
+    let trace = m00 + m11 + m22
+    if trace > 0.0 {
+        let s = std.f32.sqrt(trace + 1.0) * 2.0
+        return math.Quat {
+            x: (m21 - m12) / s,
+            y: (m02 - m20) / s,
+            z: (m10 - m01) / s,
+            w: 0.25 * s,
+        }
+    }
+    if m00 > m11 && m00 > m22 {
+        let s = std.f32.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        return math.Quat {
+            x: 0.25 * s,
+            y: (m01 + m10) / s,
+            z: (m02 + m20) / s,
+            w: (m21 - m12) / s,
+        }
+    }
+    if m11 > m22 {
+        let s = std.f32.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        return math.Quat {
+            x: (m01 + m10) / s,
+            y: 0.25 * s,
+            z: (m12 + m21) / s,
+            w: (m02 - m20) / s,
+        }
+    }
+    let s = std.f32.sqrt(1.0 + m22 - m00 - m11) * 2.0
+    math.Quat {
+        x: (m02 + m20) / s,
+        y: (m12 + m21) / s,
+        z: 0.25 * s,
+        w: (m10 - m01) / s,
+    }
+}
+
+/// Builds a camera at `eye` looking at `target` with `up` as the approximate world up.
+///
+/// Right-handed look-at: `forward = normalize(target - eye)`, `right = normalize(cross(forward, up))`,
+/// `up' = cross(right, forward)`. The resulting view space has the camera at the origin
+/// looking along -Z, +X right and +Y up. Projection fields keep their defaults.
+/// Fails INVALID_ARGUMENT for non-finite inputs, `target == eye`, or an `up` vector
+/// collinear with the view direction.
+pub fn Camera3D.from_look_at(eye: math.Vec3, target: math.Vec3, up: math.Vec3) -> Camera3D fails { core.Error } {
+    if !std.f32.is_finite(eye.x) || !std.f32.is_finite(eye.y) || !std.f32.is_finite(eye.z) {
+        fail camera_error("eye", "look-at eye position must be finite")
+    }
+    if !std.f32.is_finite(target.x) || !std.f32.is_finite(target.y) || !std.f32.is_finite(target.z) {
+        fail camera_error("target", "look-at target must be finite")
+    }
+    if !std.f32.is_finite(up.x) || !std.f32.is_finite(up.y) || !std.f32.is_finite(up.z) {
+        fail camera_error("up", "look-at up vector must be finite")
+    }
+    let to_target = math.Vec3.sub(target, eye)
+    if math.Vec3.length_squared(to_target) == 0.0 {
+        fail camera_error("target", "look-at target must differ from the eye position")
+    }
+    let forward = math.Vec3.normalized(to_target) ?? math.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    let right_raw = math.Vec3.cross(forward, up)
+    if math.Vec3.length_squared(right_raw) == 0.0 {
+        fail camera_error("up", "look-at up vector must not be collinear with the view direction")
+    }
+    let right = math.Vec3.normalized(right_raw) ?? math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    let true_up = math.Vec3.cross(right, forward)
+    Camera3D { position: eye, rotation: quat_from_basis(right, true_up, forward) }
+}
+
+/// World-to-view matrix: inverse of the camera world transform. Rotates by the inverse
+/// of `rotation` (so the camera looks along view-space -Z) and translates by `-position`.
+pub fn Camera3D.view_matrix(c: Camera3D) -> math.Mat4 fails { core.Error } {
+    validate_camera(c)?
+    let q = math.Quat.normalized(c.rotation) ?? math.Quat.identity()
+    let rotation = math.Mat4.from_quat(q)
+    let inverse_rotation = math.Mat4.transpose(rotation)
+    let translate_back = math.Mat4.translation(math.Vec3 {
+        x: 0.0 - c.position.x,
+        y: 0.0 - c.position.y,
+        z: 0.0 - c.position.z,
+    })
+    math.Mat4.mul(inverse_rotation, translate_back)
+}
+
+/// Right-handed perspective projection with engine depth [0, 1] for an explicit aspect
+/// (`width / height`). `w_clip = -z_view`; view-space `z = -near` maps to depth 0 and
+/// `z = -far` maps to depth 1.
+pub fn Camera3D.projection_matrix_aspect(c: Camera3D, aspect: f32) -> math.Mat4 fails { core.Error } {
+    validate_camera(c)?
+    validate_aspect(aspect)?
+    let focal = 1.0 / std.f32.tan(c.fov_y * 0.5)
+    let depth_scale = c.far / (c.near - c.far)
+    let depth_bias = (c.near * c.far) / (c.near - c.far)
+    math.Mat4.from_cols(
+        math.Vec4 { x: focal / aspect, y: 0.0, z: 0.0, w: 0.0 },
+        math.Vec4 { x: 0.0, y: focal, z: 0.0, w: 0.0 },
+        math.Vec4 { x: 0.0, y: 0.0, z: depth_scale, w: 0.0 - 1.0 },
+        math.Vec4 { x: 0.0, y: 0.0, z: depth_bias, w: 0.0 },
+    )
+}
+
+/// Perspective projection for a pixel viewport; aspect = `viewport_width / viewport_height`.
+pub fn Camera3D.projection_matrix(c: Camera3D, viewport_width: u32, viewport_height: u32) -> math.Mat4 fails { core.Error } {
+    validate_camera(c)?
+    let aspect = viewport_aspect(viewport_width, viewport_height)?
+    Camera3D.projection_matrix_aspect(c, aspect)?
+}
+
+/// `projection_matrix_aspect * view_matrix` for an explicit aspect.
+pub fn Camera3D.view_projection_aspect(c: Camera3D, aspect: f32) -> math.Mat4 fails { core.Error } {
+    validate_camera(c)?
+    validate_aspect(aspect)?
+    let proj = Camera3D.projection_matrix_aspect(c, aspect)?
+    let view = Camera3D.view_matrix(c)?
+    math.Mat4.mul(proj, view)
+}
+
+/// `projection_matrix * view_matrix` for a pixel viewport (column vectors: `clip = P * V * world`).
+pub fn Camera3D.view_projection(c: Camera3D, viewport_width: u32, viewport_height: u32) -> math.Mat4 fails { core.Error } {
+    validate_camera(c)?
+    let aspect = viewport_aspect(viewport_width, viewport_height)?
+    Camera3D.view_projection_aspect(c, aspect)?
+}

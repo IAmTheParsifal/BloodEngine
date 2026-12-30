@@ -1,0 +1,274 @@
+namespace core
+
+fn config_error(hz: u32, max_delta: f64, max_catch_up: u32) -> Error {
+    try {
+        let _s = FixedStep.new(hz, max_delta, max_catch_up)?
+        Error.new(ErrorCode.NotFound, "expected failure did not happen")
+    } catch { e => e }
+}
+
+fn has_field(e: Error, want: str) -> bool {
+    if e.context.field is .Some(f) {
+        return f == want
+    }
+    false
+}
+
+test "default fixed step configuration matches approved policy" {
+    let s = FixedStep.with_defaults()
+    assert s.hz() == 60
+    assert s.fixed_dt_seconds() == 1.0 / 60.0
+    assert s.max_frame_delta_seconds() == 0.25
+    assert s.max_catch_up() == 8
+    assert s.accumulator().is_zero()
+    assert s.total_frames() == 0
+    assert s.total_steps() == 0
+    assert s.dropped_steps() == 0
+    assert s.dropped_time().is_zero()
+    assert s.clamped_frames() == 0
+    assert s.invalid_deltas() == 0
+    assert DEFAULT_FIXED_HZ == 60
+    assert DEFAULT_MAX_FRAME_DELTA_SECONDS == 0.25
+    assert DEFAULT_MAX_CATCH_UP == 8
+}
+
+test "fixed step config rejects invalid parameters with INVALID_ARGUMENT" {
+    let zero_hz = config_error(0, 0.25, 8)
+    assert zero_hz.code == ErrorCode.InvalidArgument
+    assert has_field(zero_hz, "hz")
+    assert zero_hz.message.len() > 0
+
+    let high_hz = config_error(MAX_FIXED_HZ + 1, 0.25, 8)
+    assert high_hz.code == ErrorCode.InvalidArgument
+    assert has_field(high_hz, "hz")
+
+    let zero_clamp = config_error(60, 0.0, 8)
+    assert zero_clamp.code == ErrorCode.InvalidArgument
+    assert has_field(zero_clamp, "max_frame_delta_seconds")
+
+    let negative_clamp = config_error(60, -0.1, 8)
+    assert negative_clamp.code == ErrorCode.InvalidArgument
+    assert has_field(negative_clamp, "max_frame_delta_seconds")
+
+    let nan_clamp = config_error(60, std.f64.NAN, 8)
+    assert nan_clamp.code == ErrorCode.InvalidArgument
+    assert has_field(nan_clamp, "max_frame_delta_seconds")
+
+    let inf_clamp = config_error(60, std.f64.INFINITY, 8)
+    assert inf_clamp.code == ErrorCode.InvalidArgument
+    assert has_field(inf_clamp, "max_frame_delta_seconds")
+
+    let huge_clamp = config_error(60, MAX_FRAME_DELTA_LIMIT_SECONDS + 1.0, 8)
+    assert huge_clamp.code == ErrorCode.InvalidArgument
+    assert has_field(huge_clamp, "max_frame_delta_seconds")
+
+    let zero_catch_up = config_error(60, 0.25, 0)
+    assert zero_catch_up.code == ErrorCode.InvalidArgument
+    assert has_field(zero_catch_up, "max_catch_up")
+
+    let min_valid = FixedStep.new(1, 0.001, 1)?
+    assert min_valid.hz() == 1
+    assert min_valid.fixed_dt_seconds() == 1.0
+    let max_valid = FixedStep.new(MAX_FIXED_HZ, MAX_FRAME_DELTA_LIMIT_SECONDS, 1)?
+    assert max_valid.hz() == MAX_FIXED_HZ
+    assert max_valid.max_frame_delta_seconds() == MAX_FRAME_DELTA_LIMIT_SECONDS
+}
+
+test "zero, small and exact frame deltas accumulate with fractional carry" {
+    let s = FixedStep.new(100, 1.0, 4)?
+    assert s.fixed_dt_seconds() == 0.01
+
+    let r0 = s.advance(0.0)
+    assert r0.steps == 0
+    assert r0.accumulator.is_zero()
+    assert !r0.invalid_delta
+
+    let r1 = s.advance(0.004)
+    assert r1.steps == 0
+    assert r1.accumulator.nanos() == 4_000_000
+
+    let r2 = s.advance(0.004)
+    assert r2.steps == 0
+    assert r2.accumulator.nanos() == 8_000_000
+
+    let r3 = s.advance(0.004)
+    assert r3.steps == 1
+    assert r3.accumulator.nanos() == 2_000_000
+
+    let r4 = s.advance(0.010)
+    assert r4.steps == 1
+    assert r4.accumulator.nanos() == 2_000_000
+
+    let r5 = s.advance(0.030)
+    assert r5.steps == 3
+    assert r5.accumulator.nanos() == 2_000_000
+    assert r5.fixed_dt_seconds == 0.01
+    assert !r5.clamped && !r5.invalid_delta && !r5.catch_up_limited
+    assert r5.dropped_steps == 0
+    assert r5.dropped_time.is_zero()
+
+    assert s.total_frames() == 6
+    assert s.total_steps() == 5
+    assert s.accumulator().nanos() == 2_000_000
+    assert s.dropped_steps() == 0
+    assert s.clamped_frames() == 0
+    assert s.invalid_deltas() == 0
+}
+
+test "default 60 Hz fractional carry and one step per 1/60 frame" {
+    let s = FixedStep.with_defaults()
+    let step = 1.0 / 60.0
+    let i = 0u64
+    while i < 60 {
+        let r = s.advance(step)
+        assert r.steps == 1
+        assert !r.clamped && !r.invalid_delta && !r.catch_up_limited
+        i += 1
+    }
+    assert s.total_steps() == 60
+    assert s.dropped_steps() == 0
+
+    let f = FixedStep.with_defaults()
+    let a = f.advance(0.005)
+    assert a.steps == 0
+    assert a.accumulator.nanos() == 5_000_000
+    let b = f.advance(0.005)
+    assert b.steps == 0
+    assert b.accumulator.nanos() == 10_000_000
+    let c = f.advance(0.005)
+    assert c.steps == 0
+    assert c.accumulator.nanos() == 15_000_000
+    let d = f.advance(0.005)
+    assert d.steps == 1
+    assert d.accumulator.nanos() == 3_333_333
+    assert f.total_steps() == 1
+}
+
+test "huge frame delta clamps to max and catch-up drops excess steps" {
+    let s = FixedStep.with_defaults()
+    let r = s.advance(10.0)
+    assert r.clamped
+    assert !r.invalid_delta
+    assert r.catch_up_limited
+    assert r.steps == 8
+    assert r.dropped_steps == 7
+    assert r.dropped_time.nanos() == 116_666_666
+    assert r.accumulator.is_zero()
+    assert r.fixed_dt_seconds == 1.0 / 60.0
+
+    assert s.total_frames() == 1
+    assert s.total_steps() == 8
+    assert s.dropped_steps() == 7
+    assert s.dropped_time().nanos() == 116_666_666
+    assert s.clamped_frames() == 1
+    assert s.invalid_deltas() == 0
+
+    let next = s.advance(1.0 / 60.0)
+    assert !next.clamped
+    assert !next.catch_up_limited
+    assert next.steps == 1
+    assert next.dropped_steps == 0
+    assert s.total_steps() == 9
+    assert s.clamped_frames() == 1
+
+    // Exactly the clamp value is not clamped, but 15 due steps still hit the 8-step bound.
+    let boundary = FixedStep.with_defaults()
+    let b = boundary.advance(0.25)
+    assert !b.clamped
+    assert b.catch_up_limited
+    assert b.steps == 8
+    assert b.dropped_steps == 7
+    assert b.accumulator.is_zero()
+    assert boundary.clamped_frames() == 0
+    assert boundary.dropped_steps() == 7
+}
+
+test "catch-up cap drops full excess steps and preserves fractional remainder" {
+    let s = FixedStep.new(100, 1.0, 3)?
+    let r = s.advance(0.256)
+    assert !r.clamped
+    assert r.catch_up_limited
+    assert r.steps == 3
+    assert r.dropped_steps == 22
+    assert r.dropped_time.nanos() == 220_000_000
+    assert r.accumulator.nanos() == 6_000_000
+    assert s.dropped_steps() == 22
+    assert s.dropped_time().nanos() == 220_000_000
+
+    let next = s.advance(0.004)
+    assert next.steps == 1
+    assert next.accumulator.is_zero()
+    assert !next.catch_up_limited
+    assert next.dropped_steps == 0
+    assert s.total_steps() == 4
+    assert s.dropped_steps() == 22
+}
+
+test "non-finite and negative frame deltas are treated as zero" {
+    let s = FixedStep.with_defaults()
+    let base = s.advance(0.001)
+    assert base.steps == 0
+    assert base.accumulator.nanos() == 1_000_000
+
+    let nan = s.advance(std.f64.NAN)
+    assert nan.invalid_delta
+    assert !nan.clamped
+    assert nan.steps == 0
+    assert nan.dropped_steps == 0
+    assert nan.accumulator.nanos() == 1_000_000
+
+    let inf = s.advance(std.f64.INFINITY)
+    assert inf.invalid_delta
+    assert inf.steps == 0
+    assert inf.accumulator.nanos() == 1_000_000
+
+    let neg_inf = s.advance(std.f64.NEG_INFINITY)
+    assert neg_inf.invalid_delta
+    assert neg_inf.steps == 0
+    assert neg_inf.accumulator.nanos() == 1_000_000
+
+    let negative = s.advance(-0.5)
+    assert negative.invalid_delta
+    assert negative.steps == 0
+    assert negative.accumulator.nanos() == 1_000_000
+
+    let tiny_negative = s.advance(-0.000000001)
+    assert tiny_negative.invalid_delta
+    assert tiny_negative.steps == 0
+
+    let negative_zero = s.advance(-0.0)
+    assert !negative_zero.invalid_delta
+    assert negative_zero.steps == 0
+    assert negative_zero.accumulator.nanos() == 1_000_000
+
+    assert s.total_frames() == 7
+    assert s.invalid_deltas() == 5
+    assert s.clamped_frames() == 0
+    assert s.dropped_steps() == 0
+    assert s.total_steps() == 0
+}
+
+test "advance is deterministic for identical frame sequences" {
+    let a = FixedStep.with_defaults()
+    let b = FixedStep.with_defaults()
+    let deltas: [f64] = [0.0, 0.004, 0.02, 0.3, std.f64.NAN, -1.0, 1.0 / 60.0, 0.5, 0.25, 0.005]
+    for delta in deltas {
+        let ra = a.advance(delta)
+        let rb = b.advance(delta)
+        assert ra.steps == rb.steps
+        assert ra.fixed_dt_seconds == rb.fixed_dt_seconds
+        assert ra.accumulator.nanos() == rb.accumulator.nanos()
+        assert ra.dropped_steps == rb.dropped_steps
+        assert ra.dropped_time.nanos() == rb.dropped_time.nanos()
+        assert ra.clamped == rb.clamped
+        assert ra.invalid_delta == rb.invalid_delta
+        assert ra.catch_up_limited == rb.catch_up_limited
+    }
+    assert a.total_frames() == b.total_frames()
+    assert a.total_steps() == b.total_steps()
+    assert a.accumulator().nanos() == b.accumulator().nanos()
+    assert a.dropped_steps() == b.dropped_steps()
+    assert a.dropped_time().nanos() == b.dropped_time().nanos()
+    assert a.clamped_frames() == b.clamped_frames()
+    assert a.invalid_deltas() == b.invalid_deltas()
+}

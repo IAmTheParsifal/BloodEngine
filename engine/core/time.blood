@@ -1,0 +1,92 @@
+namespace core
+
+/// Nanoseconds per second: the canonical time unit for Duration, Clock and FixedStep.
+pub const NANOS_PER_SECOND: i64 = 1_000_000_000
+
+/// Largest finite absolute second value accepted by Duration.from_seconds_f64 (~285 years).
+pub const MAX_DURATION_SECONDS: f64 = 9_000_000_000.0
+
+/// Signed time span stored as an exact integer number of nanoseconds.
+/// Avoids binary floating-point drift in accumulated time; convert to seconds only at
+/// boundaries that need floating-point seconds (`Duration.as_seconds_f64`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Duration {
+    nanos: i64,
+}
+
+/// Zero duration.
+pub fn Duration.zero() -> Duration {
+    Duration { nanos: 0 }
+}
+
+/// Builds a duration from an integer nanosecond count. Negative values are allowed.
+pub fn Duration.from_nanos(nanos: i64) -> Duration {
+    Duration { nanos }
+}
+
+/// Converts finite `seconds` to nanoseconds, rounding to the nearest nanosecond.
+/// Negative values are allowed (signed span). Fails with `INVALID_ARGUMENT` when `seconds`
+/// is NaN, infinite, or its magnitude exceeds `MAX_DURATION_SECONDS`.
+pub fn Duration.from_seconds_f64(seconds: f64) -> Duration fails { Error } {
+    if !std.f64.is_finite(seconds) {
+        fail Error.invalid_argument("duration seconds must be finite")
+    }
+    if std.f64.abs(seconds) > MAX_DURATION_SECONDS {
+        fail Error.invalid_argument("duration seconds magnitude exceeds the supported range (max 9e9 seconds)")
+    }
+    let rounded = std.f64.round(seconds * 1_000_000_000.0)
+    Duration { nanos: std.f64.to_i64(rounded) }
+}
+
+/// Integer nanosecond count (may be negative).
+pub fn Duration.nanos(d: Duration) -> i64 {
+    d.nanos
+}
+
+/// Duration in seconds as `f64`.
+pub fn Duration.as_seconds_f64(d: Duration) -> f64 {
+    d.nanos.to_f64() / NANOS_PER_SECOND.to_f64()
+}
+
+/// True when this duration is exactly zero.
+pub fn Duration.is_zero(d: Duration) -> bool {
+    d.nanos == 0
+}
+
+/// True when this duration is strictly negative.
+pub fn Duration.is_negative(d: Duration) -> bool {
+    d.nanos < 0
+}
+
+/// Deterministic, manually advanced monotonic clock. No wall-clock, OS or global time calls
+/// are made: tests advance it explicitly with `Duration` deltas, and the runtime may later
+/// sample a host monotonic timer and inject the resulting deltas here.
+@derive(Copy, Eq, Show)
+pub struct Clock {
+    elapsed: Duration,
+}
+
+/// Creates a clock at elapsed time zero.
+pub fn Clock.new() -> Clock {
+    Clock { elapsed: Duration.zero() }
+}
+
+/// Total time elapsed since the clock was created.
+pub fn Clock.elapsed(c: Clock) -> Duration {
+    c.elapsed
+}
+
+/// Advances the clock by a non-negative `delta` and returns the new elapsed time.
+/// Fails with `INVALID_ARGUMENT` when `delta` is negative (clocks are monotonic) or when
+/// the elapsed time would overflow 64-bit nanoseconds; the clock is unchanged on failure.
+pub fn Clock.advance(mut c: Clock, delta: Duration) -> Duration fails { Error } {
+    if delta.is_negative() {
+        fail Error.invalid_argument("clock delta must be non-negative")
+            .with_suggestion("Sanitize the time sample before advancing the clock; negative deltas are rejected.")
+    }
+    if delta.nanos > std.i64.MAX - c.elapsed.nanos {
+        fail Error.invalid_argument("clock elapsed time would overflow 64-bit nanoseconds")
+    }
+    c.elapsed = Duration.from_nanos(c.elapsed.nanos + delta.nanos)
+    c.elapsed
+}

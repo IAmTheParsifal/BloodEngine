@@ -3,6 +3,9 @@ namespace bloodengine_cli
 /// CLI version reported by `version` / `--version` (contract: docs/cli_contract.md).
 pub const VERSION: str = "0.1.0"
 
+/// Label used as `context.file` for scene JSON text supplied to `run_with_input`.
+const INPUT_LABEL: str = "<stdin>"
+
 /// Global output format selected with `--format text|json`.
 @derive(Copy, Eq, Hash, Show)
 pub enum OutputFormat {
@@ -21,28 +24,50 @@ pub struct CliOutput {
 const HELP_TEXT: str = r#"bloodengine CLI
 
 Usage:
-  bloodengine <command> [--format text|json]
-  bloodengine --help | -h
-  bloodengine --version
+  bloodengine help        [--format text|json]
+  bloodengine --help | -h [--format text|json]
+  bloodengine version     [--format text|json]
+  bloodengine --version   [--format text|json]
+  bloodengine validate    [--strict] [--format text|json]
+  bloodengine inspect     [--format text|json]
 
 Implemented commands:
   help      Show this help.
+  inspect   Inspect scene JSON and print entities, components and hierarchy.
+  validate  Validate scene JSON; --strict rejects unknown fields and components.
   version   Print the CLI version.
 
 Planned commands (not implemented in this build):
-  new, build, run, test, check, validate, inspect, capture, profile
+  new, build, run, test, check, capture, profile
 
-Global flags:
+Options:
   --format text|json   Select the output format (default: text).
+  --strict             Reject unknown fields and components (validate only).
+
+Input:
+  validate and inspect consume scene JSON text passed to run_with_input(args, input);
+  error context reports the input label as "<stdin>".
 
 Contract: docs/cli_contract.md
 "#
 
-/// Execute the CLI for `args` (argv without the program name).
+/// Execute the CLI for `args` (argv without the program name), with no input text.
+/// `validate` and `inspect` fail with a usage error (exit 2) when called this way.
 /// Pure: performs no I/O and no project mutation; returns exit code and streams.
 pub fn run(args: Vec<str>) -> CliOutput {
+    execute(args, "", false)
+}
+
+/// Execute the CLI for `args` with injected scene JSON `input` text.
+/// Pure: performs no I/O. The future native entry passes stdin or file content here.
+pub fn run_with_input(args: Vec<str>, input: str) -> CliOutput {
+    execute(args, input, true)
+}
+
+fn execute(args: Vec<str>, input: str, input_provided: bool) -> CliOutput {
     let format = OutputFormat.Text
     let format_seen = false
+    let strict_seen = false
     let command: Option<str> = Option.None
     let failure: Option<core.Error> = Option.None
     let i = 0
@@ -76,6 +101,17 @@ pub fn run(args: Vec<str>) -> CliOutput {
                         "Use --format text or --format json.",
                     ))
                 }
+            }
+        } else if arg == "--strict" {
+            if strict_seen {
+                failure = Option.Some(usage_error(
+                    core.ErrorCode.InvalidArgument,
+                    "duplicate --strict flag",
+                    "Pass --strict at most once.",
+                ))
+            } else {
+                strict_seen = true
+                i += 1
             }
         } else if arg == "--help" || arg == "-h" {
             if command.is_some() {
@@ -123,10 +159,31 @@ pub fn run(args: Vec<str>) -> CliOutput {
             "Run 'bloodengine help' to list implemented commands.",
         ))
     }
+    if command_name == "validate" {
+        if !input_provided {
+            return fail_output(command_name, format, missing_input_error(command_name))
+        }
+        return validate_command(format, strict_seen, input)
+    }
+    if command_name == "inspect" {
+        if strict_seen {
+            return fail_output(command_name, format, strict_only_validate_error())
+        }
+        if !input_provided {
+            return fail_output(command_name, format, missing_input_error(command_name))
+        }
+        return inspect_command(format, input)
+    }
     if command_name == "version" {
+        if strict_seen {
+            return fail_output(command_name, format, strict_only_validate_error())
+        }
         return version_output(format)
     }
     if command_name == "help" {
+        if strict_seen {
+            return fail_output(command_name, format, strict_only_validate_error())
+        }
         return help_output(format)
     }
     if is_planned_command(command_name) {
@@ -155,14 +212,28 @@ fn unexpected_argument(arg: str) -> core.Error {
     )
 }
 
+fn strict_only_validate_error() -> core.Error {
+    usage_error(
+        core.ErrorCode.InvalidArgument,
+        "flag '--strict' is only valid for 'validate'",
+        "Use --strict only with the validate command.",
+    )
+}
+
+fn missing_input_error(command: str) -> core.Error {
+    usage_error(
+        core.ErrorCode.InvalidArgument,
+        "command '${command}' requires scene JSON input",
+        "Call run_with_input(args, input) with the scene JSON text; the native entry passes stdin or file content.",
+    )
+}
+
 fn is_planned_command(name: str) -> bool {
     if name == "new" { return true }
     if name == "build" { return true }
     if name == "run" { return true }
     if name == "test" { return true }
     if name == "check" { return true }
-    if name == "validate" { return true }
-    if name == "inspect" { return true }
     if name == "capture" { return true }
     if name == "profile" { return true }
     false
@@ -190,6 +261,14 @@ fn help_output(format: OutputFormat) -> CliOutput {
     if format == OutputFormat.Json {
         let commands: Vec<WireCommand> = Vec.new()
         commands.push(WireCommand { name: "help", summary: "Show this help." })
+        commands.push(WireCommand {
+            name: "inspect",
+            summary: "Inspect scene JSON and print entities, components and hierarchy.",
+        })
+        commands.push(WireCommand {
+            name: "validate",
+            summary: "Validate scene JSON; --strict rejects unknown fields and components.",
+        })
         commands.push(WireCommand { name: "version", summary: "Print the CLI version." })
         let planned: Vec<str> = Vec.new()
         planned.push("new")
@@ -197,8 +276,6 @@ fn help_output(format: OutputFormat) -> CliOutput {
         planned.push("run")
         planned.push("test")
         planned.push("check")
-        planned.push("validate")
-        planned.push("inspect")
         planned.push("capture")
         planned.push("profile")
         let errors: Vec<WireDiagnostic> = Vec.new()
@@ -215,6 +292,321 @@ fn help_output(format: OutputFormat) -> CliOutput {
     } else {
         CliOutput { exit_code: 0, stdout: HELP_TEXT.clone(), stderr: "" }
     }
+}
+
+fn validate_command(format: OutputFormat, strict: bool, input: str) -> CliOutput {
+    let outcome = try {
+        scene.parse_scene_with(input, INPUT_LABEL, scene.ParseOptions { strict: strict })?
+    } catch { e => return command_failure("validate", format, e) }
+
+    let entity_count = outcome.scene.entities.len()
+    let transform_count = 0u64
+    let sprite_count = 0u64
+    let idx = 0u64
+    while idx < entity_count {
+        if outcome.scene.entities[idx].transform.is_some() {
+            transform_count += 1
+        }
+        if outcome.scene.entities[idx].sprite.is_some() {
+            sprite_count += 1
+        }
+        idx += 1
+    }
+    let warning_count = outcome.warnings.len()
+    let format_version = scene.FORMAT_VERSION
+    if format == OutputFormat.Json {
+        let errors: Vec<WireDiagnostic> = Vec.new()
+        let data = WireValidateData {
+            format_version: format_version,
+            name: outcome.scene.name.clone(),
+            entity_count: entity_count,
+            component_counts: WireComponentCounts {
+                transform: transform_count,
+                sprite: sprite_count,
+            },
+            warning_count: warning_count,
+        }
+        let envelope = WireValidateEnvelope {
+            success: true,
+            command: "validate",
+            errors: errors,
+            warnings: wire_warnings(outcome.warnings),
+            data: data,
+        }
+        CliOutput { exit_code: 0, stdout: std.json.encode(envelope), stderr: "" }
+    } else {
+        let out = "valid scene '${outcome.scene.name}' (format ${format_version})\n"
+        out.push("entities: ${entity_count}\n")
+        out.push("components: transform=${transform_count} sprite=${sprite_count}\n")
+        out.push("warnings: ${warning_count}\n")
+        let stderr = diagnostics_text(outcome.warnings, "warning")
+        CliOutput { exit_code: 0, stdout: out, stderr: stderr }
+    }
+}
+
+fn inspect_command(format: OutputFormat, input: str) -> CliOutput {
+    let outcome = try {
+        scene.parse_scene_with(input, INPUT_LABEL, scene.ParseOptions {})?
+    } catch { e => return command_failure("inspect", format, e) }
+
+    let entity_count = outcome.scene.entities.len()
+    let warning_count = outcome.warnings.len()
+    let format_version = scene.FORMAT_VERSION
+    let order = sorted_entity_order(outcome.scene.entities)
+    let hierarchy = build_hierarchy(outcome.scene.entities, order)
+    if format == OutputFormat.Json {
+        let entities: Vec<WireSceneEntity> = Vec.new()
+        let pos = 0u64
+        while pos < entity_count {
+            let idx = order[pos]
+            let transform: Option<WireTransform> = if outcome.scene.entities[idx].transform is .Some(t) {
+                Option.Some(wire_transform(t))
+            } else {
+                Option.None
+            }
+            let sprite: Option<WireSprite> = if outcome.scene.entities[idx].sprite is .Some(s) {
+                Option.Some(WireSprite { asset: s.asset.clone() })
+            } else {
+                Option.None
+            }
+            entities.push(WireSceneEntity {
+                id: outcome.scene.entities[idx].id.clone(),
+                name: outcome.scene.entities[idx].name.clone(),
+                parent: outcome.scene.entities[idx].parent.clone(),
+                transform: transform,
+                sprite: sprite,
+            })
+            pos += 1
+        }
+        let errors: Vec<WireDiagnostic> = Vec.new()
+        let data = WireInspectData {
+            format_version: format_version,
+            name: outcome.scene.name.clone(),
+            entity_count: entity_count,
+            warning_count: warning_count,
+            entities: entities,
+            hierarchy: hierarchy,
+        }
+        let envelope = WireInspectEnvelope {
+            success: true,
+            command: "inspect",
+            errors: errors,
+            warnings: wire_warnings(outcome.warnings),
+            data: data,
+        }
+        CliOutput { exit_code: 0, stdout: std.json.encode(envelope), stderr: "" }
+    } else {
+        let out = inspect_text(
+            outcome.scene.entities,
+            order,
+            outcome.scene.name,
+            format_version,
+            warning_count,
+            hierarchy,
+        )
+        let stderr = diagnostics_text(outcome.warnings, "warning")
+        CliOutput { exit_code: 0, stdout: out, stderr: stderr }
+    }
+}
+
+fn sorted_entity_order(entities: Vec<scene.SceneEntity>) -> Vec<u64> {
+    let n = entities.len()
+    let order: Vec<u64> = Vec.new()
+    for i in 0..n {
+        order.push(i)
+    }
+    // Selection sort keeps ordering explicit and independent of sort closures.
+    let k = 0u64
+    while k < n {
+        let min = k
+        let j = k + 1
+        while j < n {
+            if std.text.cmp(entities[order[j]].id, entities[order[min]].id) == std.Ordering.Less {
+                min = j
+            }
+            j += 1
+        }
+        if min != k {
+            let tmp = order[k]
+            order[k] = order[min]
+            order[min] = tmp
+        }
+        k += 1
+    }
+    order
+}
+
+fn build_hierarchy(entities: Vec<scene.SceneEntity>, order: Vec<u64>) -> WireHierarchy {
+    let roots: Vec<str> = Vec.new()
+    let parent_ids: Vec<str> = Vec.new()
+    let seen: Map<str, bool> = Map.new()
+    let pos = 0u64
+    while pos < order.len() {
+        let idx = order[pos]
+        if entities[idx].parent is .Some(pid) {
+            if !seen.contains(pid) {
+                seen.insert(pid.clone(), true)
+                parent_ids.push(pid.clone())
+            }
+        } else {
+            roots.push(entities[idx].id.clone())
+        }
+        pos += 1
+    }
+    let k = 0u64
+    while k < parent_ids.len() {
+        let min = k
+        let j = k + 1
+        while j < parent_ids.len() {
+            if std.text.cmp(parent_ids[j], parent_ids[min]) == std.Ordering.Less {
+                min = j
+            }
+            j += 1
+        }
+        if min != k {
+            let tmp = parent_ids[k].clone()
+            parent_ids[k] = parent_ids[min].clone()
+            parent_ids[min] = tmp
+        }
+        k += 1
+    }
+    let groups: Vec<WireChildren> = Vec.new()
+    let pi = 0u64
+    while pi < parent_ids.len() {
+        let pid = parent_ids[pi]
+        let kids: Vec<str> = Vec.new()
+        let pos2 = 0u64
+        while pos2 < order.len() {
+            let idx = order[pos2]
+            if entities[idx].parent is .Some(p) {
+                if p == pid {
+                    kids.push(entities[idx].id.clone())
+                }
+            }
+            pos2 += 1
+        }
+        groups.push(WireChildren { parent: pid.clone(), children: kids })
+        pi += 1
+    }
+    WireHierarchy { roots: roots, children: groups }
+}
+
+fn wire_transform(t: math.Transform) -> WireTransform {
+    let translation: Vec<f32> = Vec.new()
+    translation.push(t.translation.x)
+    translation.push(t.translation.y)
+    translation.push(t.translation.z)
+    let rotation: Vec<f32> = Vec.new()
+    rotation.push(t.rotation.x)
+    rotation.push(t.rotation.y)
+    rotation.push(t.rotation.z)
+    rotation.push(t.rotation.w)
+    let scale: Vec<f32> = Vec.new()
+    scale.push(t.scale.x)
+    scale.push(t.scale.y)
+    scale.push(t.scale.z)
+    WireTransform { translation: translation, rotation: rotation, scale: scale }
+}
+
+fn vec3_text(v: math.Vec3) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.f32(v.x)
+    w.f32(v.y)
+    w.f32(v.z)
+    w.end_array()
+    w.finish()
+}
+
+fn quat_text(q: math.Quat) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.f32(q.x)
+    w.f32(q.y)
+    w.f32(q.z)
+    w.f32(q.w)
+    w.end_array()
+    w.finish()
+}
+
+fn inspect_text(
+    entities: Vec<scene.SceneEntity>,
+    order: Vec<u64>,
+    scene_name: str,
+    format_version: u64,
+    warning_count: u64,
+    hierarchy: WireHierarchy,
+) -> str {
+    let out = "scene '${scene_name}' (format ${format_version})\n"
+    out.push("entities: ${entities.len()}\n")
+    out.push("warnings: ${warning_count}\n")
+    let pos = 0u64
+    while pos < order.len() {
+        let idx = order[pos]
+        out.push("entity ")
+        out.push(entities[idx].id)
+        if entities[idx].name is .Some(display_name) {
+            out.push(" name='")
+            out.push(display_name)
+            out.push("'")
+        }
+        if entities[idx].parent is .Some(parent_id) {
+            out.push(" parent=")
+            out.push(parent_id)
+        }
+        out.push("\n")
+        if entities[idx].transform is .Some(t) {
+            out.push("  transform translation=")
+            out.push(vec3_text(t.translation))
+            out.push(" rotation=")
+            out.push(quat_text(t.rotation))
+            out.push(" scale=")
+            out.push(vec3_text(t.scale))
+            out.push("\n")
+        }
+        if entities[idx].sprite is .Some(s) {
+            out.push("  sprite asset=")
+            out.push(s.asset)
+            out.push("\n")
+        }
+        pos += 1
+    }
+    out.push("roots: ")
+    if hierarchy.roots.len() == 0 {
+        out.push("(none)")
+    } else {
+        let r = 0u64
+        while r < hierarchy.roots.len() {
+            if r > 0 {
+                out.push(", ")
+            }
+            out.push(hierarchy.roots[r])
+            r += 1
+        }
+    }
+    out.push("\n")
+    if hierarchy.children.len() == 0 {
+        out.push("children: (none)\n")
+    } else {
+        let g = 0u64
+        while g < hierarchy.children.len() {
+            out.push("children: ")
+            out.push(hierarchy.children[g].parent)
+            out.push(" -> ")
+            let kids = hierarchy.children[g].children
+            let c = 0u64
+            while c < kids.len() {
+                if c > 0 {
+                    out.push(", ")
+                }
+                out.push(kids[c])
+                c += 1
+            }
+            out.push("\n")
+            g += 1
+        }
+    }
+    out
 }
 
 fn fail_output(command: str, format: OutputFormat, err: core.Error) -> CliOutput {
@@ -235,12 +627,46 @@ fn fail_output(command: str, format: OutputFormat, err: core.Error) -> CliOutput
     }
 }
 
+fn command_failure(command: str, format: OutputFormat, err: core.Error) -> CliOutput {
+    if format == OutputFormat.Json {
+        let errors: Vec<WireDiagnostic> = Vec.new()
+        errors.push(wire_diagnostic(err, "error"))
+        let warnings: Vec<WireDiagnostic> = Vec.new()
+        let envelope = WireEnvelope {
+            success: false,
+            command: command.clone(),
+            errors: errors,
+            warnings: warnings,
+            data: WireData {},
+        }
+        CliOutput { exit_code: 1, stdout: std.json.encode(envelope), stderr: "" }
+    } else {
+        CliOutput { exit_code: 1, stdout: "", stderr: format_diagnostic(err, "error") }
+    }
+}
+
 fn format_diagnostic(e: core.Error, severity: str) -> str {
     let out = "${severity} [${e.code.as_str()}]: ${e.message}\n"
     if e.suggestion is .Some(s) {
         out.push("suggestion: ")
         out.push(s)
         out.push("\n")
+    }
+    out
+}
+
+fn diagnostics_text(diags: Vec<core.Error>, severity: str) -> str {
+    let out = ""
+    for diag in diags {
+        out.push(format_diagnostic(diag, severity))
+    }
+    out
+}
+
+fn wire_warnings(warnings: Vec<core.Error>) -> Vec<WireDiagnostic> {
+    let out: Vec<WireDiagnostic> = Vec.new()
+    for warning in warnings {
+        out.push(wire_diagnostic(warning, "warning"))
     }
     out
 }
@@ -311,4 +737,80 @@ struct WireEnvelope {
     errors: Vec<WireDiagnostic>
     warnings: Vec<WireDiagnostic>
     data: WireData
+}
+
+@derive(Copy, std.Json)
+struct WireComponentCounts {
+    transform: u64
+    sprite: u64
+}
+
+@derive(std.Json)
+struct WireValidateData {
+    format_version: u64
+    name: str
+    entity_count: u64
+    component_counts: WireComponentCounts
+    warning_count: u64
+}
+
+@derive(std.Json)
+struct WireValidateEnvelope {
+    success: bool
+    command: str
+    errors: Vec<WireDiagnostic>
+    warnings: Vec<WireDiagnostic>
+    data: WireValidateData
+}
+
+@derive(std.Json)
+struct WireTransform {
+    translation: Vec<f32>
+    rotation: Vec<f32>
+    scale: Vec<f32>
+}
+
+@derive(std.Json)
+struct WireSprite {
+    asset: str
+}
+
+@derive(std.Json)
+struct WireSceneEntity {
+    id: str
+    @std.Json(omit_empty) name: Option<str> = Option.None
+    @std.Json(omit_empty) parent: Option<str> = Option.None
+    @std.Json(omit_empty) transform: Option<WireTransform> = Option.None
+    @std.Json(omit_empty) sprite: Option<WireSprite> = Option.None
+}
+
+@derive(std.Json)
+struct WireChildren {
+    parent: str
+    children: Vec<str>
+}
+
+@derive(std.Json)
+struct WireHierarchy {
+    roots: Vec<str>
+    children: Vec<WireChildren>
+}
+
+@derive(std.Json)
+struct WireInspectData {
+    format_version: u64
+    name: str
+    entity_count: u64
+    warning_count: u64
+    entities: Vec<WireSceneEntity>
+    hierarchy: WireHierarchy
+}
+
+@derive(std.Json)
+struct WireInspectEnvelope {
+    success: bool
+    command: str
+    errors: Vec<WireDiagnostic>
+    warnings: Vec<WireDiagnostic>
+    data: WireInspectData
 }

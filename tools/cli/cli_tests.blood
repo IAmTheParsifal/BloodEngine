@@ -1,5 +1,15 @@
 namespace bloodengine_cli
 
+const SCENE_VALID: str = "{\"version\":1,\"name\":\"Valid\",\"entities\":[{\"id\":\"a\",\"components\":{\"Sprite\":{\"asset\":\"hero\"}}},{\"id\":\"b\",\"parent\":\"a\",\"components\":{}}]}"
+
+const SCENE_WITH_UNKNOWNS: str = "{\"version\":1,\"name\":\"WarnScene\",\"extra\":true,\"entities\":[{\"id\":\"a\",\"components\":{\"Light\":{\"intensity\":3},\"Transform\":{\"translation\":[1,2,3]}}}]}"
+
+const SCENE_UNKNOWN_COMPONENT: str = "{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Light\":{}}}]}"
+
+const SCENE_INSPECT: str = "{\"version\":1,\"name\":\"MainScene\",\"entities\":[{\"id\":\"player\",\"name\":\"Player\",\"components\":{\"Transform\":{\"translation\":[1.5,2,-3],\"rotation\":[0,0,0,2],\"scale\":[2,2,2]},\"Sprite\":{\"asset\":\"player_texture\"}}},{\"id\":\"world\",\"components\":{\"Transform\":{\"translation\":[10,0,0],\"rotation\":[0,0,3,4],\"scale\":[1,1,1]}}},{\"id\":\"child\",\"parent\":\"player\",\"components\":{}}]}"
+
+const SCENE_HIERARCHY: str = "{\"version\":1,\"name\":\"H\",\"entities\":[{\"id\":\"z\",\"parent\":\"root\",\"components\":{}},{\"id\":\"a\",\"parent\":\"root\",\"components\":{}},{\"id\":\"root\",\"components\":{}},{\"id\":\"m\",\"parent\":\"root\",\"components\":{}},{\"id\":\"solo\",\"components\":{}}]}"
+
 test "version text output is deterministic" {
     let out = run(["version"].to_vec())
     assert out.exit_code == 0
@@ -7,6 +17,7 @@ test "version text output is deterministic" {
     assert out.stderr == ""
     assert run(["--version"].to_vec()) == out
     assert run(["version"].to_vec()) == out
+    assert run_with_input(["version"].to_vec(), "ignored input") == out
 }
 
 test "version json output is a valid success envelope" {
@@ -32,8 +43,11 @@ test "help text lists implemented commands and the contract" {
     assert out.stderr == ""
     assert out.stdout.starts_with("bloodengine CLI\n")
     assert out.stdout.contains("  help")
+    assert out.stdout.contains("  inspect")
+    assert out.stdout.contains("  validate")
     assert out.stdout.contains("  version")
     assert out.stdout.contains("--format text|json")
+    assert out.stdout.contains("--strict")
     assert out.stdout.contains("docs/cli_contract.md")
     assert run(["--help"].to_vec()) == out
     assert run(["-h"].to_vec()) == out
@@ -44,6 +58,7 @@ test "help json output is a valid success envelope with command data" {
     let out = run(["help", "--format", "json"].to_vec())
     assert out.exit_code == 0
     assert out.stderr == ""
+    assert out.stdout == "{\"success\":true,\"command\":\"help\",\"errors\":[],\"warnings\":[],\"data\":{\"commands\":[{\"name\":\"help\",\"summary\":\"Show this help.\"},{\"name\":\"inspect\",\"summary\":\"Inspect scene JSON and print entities, components and hierarchy.\"},{\"name\":\"validate\",\"summary\":\"Validate scene JSON; --strict rejects unknown fields and components.\"},{\"name\":\"version\",\"summary\":\"Print the CLI version.\"}],\"planned_commands\":[\"new\",\"build\",\"run\",\"test\",\"check\",\"capture\",\"profile\"]}}"
     let v = std.json.Value.parse(out.stdout)?
     assert (v.get("success")?.as_bool() ?? false)
     assert (v.get("command")?.as_str() ?? "") == "help"
@@ -51,17 +66,20 @@ test "help json output is a valid success envelope with command data" {
     assert v.get("warnings")?.len() == 0
     let data = v.get("data")?
     let commands = data.get("commands")?
-    assert commands.len() == 2
+    assert commands.len() == 4
     assert (commands.at(0)?.get("name")?.as_str() ?? "") == "help"
     assert (commands.at(0)?.get("summary")?.as_str() ?? "") == "Show this help."
-    assert (commands.at(1)?.get("name")?.as_str() ?? "") == "version"
-    assert (commands.at(1)?.get("summary")?.as_str() ?? "") == "Print the CLI version."
+    assert (commands.at(1)?.get("name")?.as_str() ?? "") == "inspect"
+    assert (commands.at(1)?.get("summary")?.as_str() ?? "") == "Inspect scene JSON and print entities, components and hierarchy."
+    assert (commands.at(2)?.get("name")?.as_str() ?? "") == "validate"
+    assert (commands.at(2)?.get("summary")?.as_str() ?? "") == "Validate scene JSON; --strict rejects unknown fields and components."
+    assert (commands.at(3)?.get("name")?.as_str() ?? "") == "version"
+    assert (commands.at(3)?.get("summary")?.as_str() ?? "") == "Print the CLI version."
     let planned = data.get("planned_commands")?
-    assert planned.len() == 9
+    assert planned.len() == 7
     assert (planned.at(0)?.as_str() ?? "") == "new"
-    assert (planned.at(8)?.as_str() ?? "") == "profile"
+    assert (planned.at(6)?.as_str() ?? "") == "profile"
     assert data.get_view("version").is_none()
-    assert out.stdout == "{\"success\":true,\"command\":\"help\",\"errors\":[],\"warnings\":[],\"data\":{\"commands\":[{\"name\":\"help\",\"summary\":\"Show this help.\"},{\"name\":\"version\",\"summary\":\"Print the CLI version.\"}],\"planned_commands\":[\"new\",\"build\",\"run\",\"test\",\"check\",\"validate\",\"inspect\",\"capture\",\"profile\"]}}"
     assert run(["help", "--format", "json"].to_vec()) == out
 }
 
@@ -93,7 +111,7 @@ test "unknown command fails closed in text and json" {
 }
 
 test "planned but unimplemented commands fail honestly" {
-    let planned = ["new", "build", "run", "test", "check", "validate", "inspect", "capture", "profile"].to_vec()
+    let planned = ["new", "build", "run", "test", "check", "capture", "profile"].to_vec()
     for name in planned {
         let args: Vec<str> = Vec.new()
         args.push(name.clone())
@@ -103,16 +121,21 @@ test "planned but unimplemented commands fail honestly" {
         assert out.stderr.contains("error [NOT_FOUND]: command '${name}' is planned but not implemented in this build")
         assert out.stderr.contains("docs/cli_contract.md")
     }
-    let json = run(["validate", "--format", "json"].to_vec())
+    let json = run(["build", "--format", "json"].to_vec())
     assert json.exit_code == 2
     assert json.stderr == ""
-    assert json.stdout == "{\"success\":false,\"command\":\"validate\",\"errors\":[{\"code\":\"NOT_FOUND\",\"severity\":\"error\",\"message\":\"command 'validate' is planned but not implemented in this build\",\"suggestion\":\"See docs/cli_contract.md for the command status matrix and target task IDs.\"}],\"warnings\":[],\"data\":{}}"
+    assert json.stdout == "{\"success\":false,\"command\":\"build\",\"errors\":[{\"code\":\"NOT_FOUND\",\"severity\":\"error\",\"message\":\"command 'build' is planned but not implemented in this build\",\"suggestion\":\"See docs/cli_contract.md for the command status matrix and target task IDs.\"}],\"warnings\":[],\"data\":{}}"
     let v = std.json.Value.parse(json.stdout)?
     assert !(v.get("success")?.as_bool() ?? true)
-    assert (v.get("command")?.as_str() ?? "") == "validate"
+    assert (v.get("command")?.as_str() ?? "") == "build"
     let e = v.get("errors")?.at(0)?
     assert (e.get("code")?.as_str() ?? "") == "NOT_FOUND"
     assert (e.get("message")?.as_str() ?? "").contains("planned but not implemented")
+
+    // Input text does not make a planned command succeed.
+    let with_input = run_with_input(["build", "--format", "json"].to_vec(), SCENE_VALID)
+    assert with_input.exit_code == 2
+    assert with_input == run(["build", "--format", "json"].to_vec())
 }
 
 test "unknown flags and bad format are usage errors" {
@@ -213,4 +236,333 @@ test "diagnostic context and suggestion serialize with absent fields omitted" {
     assert ctx.get_view("entity").is_none()
     assert ctx.get_view("component").is_none()
     assert ctx.get_view("asset").is_none()
+}
+
+test "validate leniently accepts a scene and propagates warnings" {
+    let json = run_with_input(["validate", "--format", "json"].to_vec(), SCENE_WITH_UNKNOWNS)
+    assert json.exit_code == 0
+    assert json.stderr == ""
+    assert json.stdout == "{\"success\":true,\"command\":\"validate\",\"errors\":[],\"warnings\":[{\"code\":\"UNKNOWN_FIELD\",\"severity\":\"warning\",\"message\":\"unknown field 'extra'\",\"context\":{\"file\":\"<stdin>\",\"field\":\"extra\"}},{\"code\":\"UNKNOWN_COMPONENT\",\"severity\":\"warning\",\"message\":\"unknown component 'Light'\",\"context\":{\"file\":\"<stdin>\",\"field\":\"entities[0].components.Light\",\"entity\":\"a\",\"component\":\"Light\"}}],\"data\":{\"format_version\":1,\"name\":\"WarnScene\",\"entity_count\":1,\"component_counts\":{\"transform\":1,\"sprite\":0},\"warning_count\":2}}"
+    let v = std.json.Value.parse(json.stdout)?
+    assert (v.get("success")?.as_bool() ?? false)
+    assert (v.get("command")?.as_str() ?? "") == "validate"
+    assert v.get("errors")?.len() == 0
+    let warnings = v.get("warnings")?
+    assert warnings.len() == 2
+    let w0 = warnings.at(0)?
+    assert (w0.get("code")?.as_str() ?? "") == "UNKNOWN_FIELD"
+    assert (w0.get("severity")?.as_str() ?? "") == "warning"
+    assert (w0.get("context")?.get("file")?.as_str() ?? "") == "<stdin>"
+    assert (w0.get("context")?.get("field")?.as_str() ?? "") == "extra"
+    let w1 = warnings.at(1)?
+    assert (w1.get("code")?.as_str() ?? "") == "UNKNOWN_COMPONENT"
+    assert (w1.get("severity")?.as_str() ?? "") == "warning"
+    assert (w1.get("context")?.get("field")?.as_str() ?? "") == "entities[0].components.Light"
+    assert (w1.get("context")?.get("entity")?.as_str() ?? "") == "a"
+    assert (w1.get("context")?.get("component")?.as_str() ?? "") == "Light"
+    let data = v.get("data")?
+    assert (data.get("format_version")?.as_u64() ?? 0) == 1
+    assert (data.get("name")?.as_str() ?? "") == "WarnScene"
+    assert (data.get("entity_count")?.as_u64() ?? 99) == 1
+    let counts = data.get("component_counts")?
+    assert (counts.get("transform")?.as_u64() ?? 99) == 1
+    assert (counts.get("sprite")?.as_u64() ?? 99) == 0
+    assert (data.get("warning_count")?.as_u64() ?? 99) == 2
+    assert data.get_view("hierarchy").is_none()
+    assert data.get_view("entities").is_none()
+
+    let text = run_with_input(["validate"].to_vec(), SCENE_WITH_UNKNOWNS)
+    assert text.exit_code == 0
+    assert text.stdout == "valid scene 'WarnScene' (format 1)\nentities: 1\ncomponents: transform=1 sprite=0\nwarnings: 2\n"
+    assert text.stderr == "warning [UNKNOWN_FIELD]: unknown field 'extra'\nwarning [UNKNOWN_COMPONENT]: unknown component 'Light'\n"
+
+    // Deterministic repeat and flag placement.
+    assert run_with_input(["validate", "--format", "json"].to_vec(), SCENE_WITH_UNKNOWNS) == json
+    assert run_with_input(["--format", "json", "validate"].to_vec(), SCENE_WITH_UNKNOWNS) == json
+}
+
+test "validate strict mode rejects unknown fields and components" {
+    let field = run_with_input(["validate", "--strict", "--format", "json"].to_vec(), SCENE_WITH_UNKNOWNS)
+    assert field.exit_code == 1
+    assert field.stderr == ""
+    assert field.stdout == "{\"success\":false,\"command\":\"validate\",\"errors\":[{\"code\":\"UNKNOWN_FIELD\",\"severity\":\"error\",\"message\":\"unknown field 'extra'\",\"context\":{\"file\":\"<stdin>\",\"field\":\"extra\"}}],\"warnings\":[],\"data\":{}}"
+    let v = std.json.Value.parse(field.stdout)?
+    assert !(v.get("success")?.as_bool() ?? true)
+    assert (v.get("command")?.as_str() ?? "") == "validate"
+    assert v.get("warnings")?.len() == 0
+    assert v.get("data")?.len() == 0
+    let e = v.get("errors")?.at(0)?
+    assert (e.get("code")?.as_str() ?? "") == "UNKNOWN_FIELD"
+    assert (e.get("severity")?.as_str() ?? "") == "error"
+    assert (e.get("context")?.get("file")?.as_str() ?? "") == "<stdin>"
+    assert (e.get("context")?.get("field")?.as_str() ?? "") == "extra"
+
+    let text = run_with_input(["validate", "--strict"].to_vec(), SCENE_WITH_UNKNOWNS)
+    assert text.exit_code == 1
+    assert text.stdout == ""
+    assert text.stderr == "error [UNKNOWN_FIELD]: unknown field 'extra'\n"
+
+    let component = run_with_input(["validate", "--strict", "--format", "json"].to_vec(), SCENE_UNKNOWN_COMPONENT)
+    assert component.exit_code == 1
+    assert component.stderr == ""
+    assert component.stdout == "{\"success\":false,\"command\":\"validate\",\"errors\":[{\"code\":\"UNKNOWN_COMPONENT\",\"severity\":\"error\",\"message\":\"unknown component 'Light'\",\"context\":{\"file\":\"<stdin>\",\"field\":\"entities[0].components.Light\",\"entity\":\"a\",\"component\":\"Light\"}}],\"warnings\":[],\"data\":{}}"
+
+    // Strict mode accepts a scene with only known fields and components.
+    let valid = run_with_input(["validate", "--strict", "--format", "json"].to_vec(), SCENE_VALID)
+    assert valid.exit_code == 0
+    assert valid.stderr == ""
+    let vv = std.json.Value.parse(valid.stdout)?
+    assert (vv.get("success")?.as_bool() ?? false)
+    assert vv.get("warnings")?.len() == 0
+    let data = vv.get("data")?
+    assert (data.get("name")?.as_str() ?? "") == "Valid"
+    assert (data.get("entity_count")?.as_u64() ?? 99) == 2
+    let counts = data.get("component_counts")?
+    assert (counts.get("transform")?.as_u64() ?? 99) == 0
+    assert (counts.get("sprite")?.as_u64() ?? 99) == 1
+    assert (data.get("warning_count")?.as_u64() ?? 99) == 0
+    // --strict works before or after the command and repeats deterministically.
+    let reordered = run_with_input(["--strict", "validate", "--format", "json"].to_vec(), SCENE_VALID)
+    assert reordered == valid
+    assert run_with_input(["validate", "--strict", "--format", "json"].to_vec(), SCENE_VALID) == valid
+}
+
+test "validate reports malformed json and semantic errors with exit 1" {
+    let malformed = run_with_input(["validate", "--format", "json"].to_vec(), "{not json")
+    assert malformed.exit_code == 1
+    assert malformed.stderr == ""
+    let mv = std.json.Value.parse(malformed.stdout)?
+    assert !(mv.get("success")?.as_bool() ?? true)
+    assert (mv.get("command")?.as_str() ?? "") == "validate"
+    assert mv.get("warnings")?.len() == 0
+    assert mv.get("data")?.len() == 0
+    let me = mv.get("errors")?.at(0)?
+    assert (me.get("code")?.as_str() ?? "") == "MALFORMED_JSON"
+    assert (me.get("severity")?.as_str() ?? "") == "error"
+    assert (me.get("message")?.as_str() ?? "").contains("malformed JSON")
+    assert (me.get("context")?.get("file")?.as_str() ?? "") == "<stdin>"
+
+    let malformed_text = run_with_input(["validate"].to_vec(), "{not json")
+    assert malformed_text.exit_code == 1
+    assert malformed_text.stdout == ""
+    assert malformed_text.stderr.starts_with("error [MALFORMED_JSON]: malformed JSON: ")
+
+    let missing = run_with_input(["validate", "--format", "json"].to_vec(), "{\"version\":1,\"name\":\"S\"}")
+    assert missing.exit_code == 1
+    assert missing.stderr == ""
+    assert missing.stdout == "{\"success\":false,\"command\":\"validate\",\"errors\":[{\"code\":\"MISSING_FIELD\",\"severity\":\"error\",\"message\":\"missing required field 'entities'\",\"context\":{\"file\":\"<stdin>\",\"field\":\"entities\"}}],\"warnings\":[],\"data\":{}}"
+
+    let dup = run_with_input(["validate", "--format", "json"].to_vec(), "{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{}},{\"id\":\"a\",\"components\":{}}]}")
+    assert dup.exit_code == 1
+    let dv = std.json.Value.parse(dup.stdout)?
+    let de = dv.get("errors")?.at(0)?
+    assert (de.get("code")?.as_str() ?? "") == "DUPLICATE_ID"
+    assert (de.get("message")?.as_str() ?? "") == "duplicate entity id 'a'"
+    assert (de.get("context")?.get("file")?.as_str() ?? "") == "<stdin>"
+    assert (de.get("context")?.get("field")?.as_str() ?? "") == "entities[1].id"
+    assert (de.get("context")?.get("entity")?.as_str() ?? "") == "a"
+
+    let parent = run_with_input(["validate", "--format", "json"].to_vec(), "{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"parent\":\"ghost\",\"components\":{}}]}")
+    assert parent.exit_code == 1
+    let pv = std.json.Value.parse(parent.stdout)?
+    let pe = pv.get("errors")?.at(0)?
+    assert (pe.get("code")?.as_str() ?? "") == "INVALID_PARENT"
+    assert (pe.get("message")?.as_str() ?? "") == "parent 'ghost' does not exist"
+    assert (pe.get("context")?.get("field")?.as_str() ?? "") == "entities[0].parent"
+    assert (pe.get("context")?.get("entity")?.as_str() ?? "") == "a"
+
+    let cycle = run_with_input(["validate", "--format", "json"].to_vec(), "{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"parent\":\"b\",\"components\":{}},{\"id\":\"b\",\"parent\":\"a\",\"components\":{}}]}")
+    assert cycle.exit_code == 1
+    let cv = std.json.Value.parse(cycle.stdout)?
+    let ce = cv.get("errors")?.at(0)?
+    assert (ce.get("code")?.as_str() ?? "") == "CYCLE_DETECTED"
+    assert (ce.get("message")?.as_str() ?? "") == "entity 'a' is part of a parent cycle"
+    assert (ce.get("context")?.get("field")?.as_str() ?? "") == "entities[0].parent"
+    assert (ce.get("context")?.get("entity")?.as_str() ?? "") == "a"
+
+    let version = run_with_input(["validate", "--format", "json"].to_vec(), "{\"version\":2,\"name\":\"S\",\"entities\":[]}")
+    assert version.exit_code == 1
+    let vv = std.json.Value.parse(version.stdout)?
+    let ve = vv.get("errors")?.at(0)?
+    assert (ve.get("code")?.as_str() ?? "") == "UNSUPPORTED_VERSION"
+    assert (ve.get("message")?.as_str() ?? "") == "unsupported scene format version 2 (supported: 1)"
+    assert (ve.get("context")?.get("field")?.as_str() ?? "") == "version"
+}
+
+test "inspect emits deterministic text and json with components and hierarchy" {
+    let json = run_with_input(["inspect", "--format", "json"].to_vec(), SCENE_INSPECT)
+    assert json.exit_code == 0
+    assert json.stderr == ""
+    assert json.stdout == "{\"success\":true,\"command\":\"inspect\",\"errors\":[],\"warnings\":[],\"data\":{\"format_version\":1,\"name\":\"MainScene\",\"entity_count\":3,\"warning_count\":0,\"entities\":[{\"id\":\"child\",\"parent\":\"player\"},{\"id\":\"player\",\"name\":\"Player\",\"transform\":{\"translation\":[1.5,2.0,-3.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[2.0,2.0,2.0]},\"sprite\":{\"asset\":\"player_texture\"}},{\"id\":\"world\",\"transform\":{\"translation\":[10.0,0.0,0.0],\"rotation\":[0.0,0.0,0.6,0.8],\"scale\":[1.0,1.0,1.0]}}],\"hierarchy\":{\"roots\":[\"player\",\"world\"],\"children\":[{\"parent\":\"player\",\"children\":[\"child\"]}]}}}"
+    let v = std.json.Value.parse(json.stdout)?
+    assert (v.get("success")?.as_bool() ?? false)
+    assert (v.get("command")?.as_str() ?? "") == "inspect"
+    assert v.get("errors")?.len() == 0
+    assert v.get("warnings")?.len() == 0
+    let data = v.get("data")?
+    assert (data.get("format_version")?.as_u64() ?? 0) == 1
+    assert (data.get("name")?.as_str() ?? "") == "MainScene"
+    assert (data.get("entity_count")?.as_u64() ?? 99) == 3
+    assert (data.get("warning_count")?.as_u64() ?? 99) == 0
+    let entities = data.get("entities")?
+    assert entities.len() == 3
+    let e0 = entities.at(0)?
+    assert (e0.get("id")?.as_str() ?? "") == "child"
+    assert e0.get_view("name").is_none()
+    assert (e0.get("parent")?.as_str() ?? "") == "player"
+    assert e0.get_view("transform").is_none()
+    assert e0.get_view("sprite").is_none()
+    let e1 = entities.at(1)?
+    assert (e1.get("id")?.as_str() ?? "") == "player"
+    assert (e1.get("name")?.as_str() ?? "") == "Player"
+    assert e1.get_view("parent").is_none()
+    let transform = e1.get("transform")?
+    assert transform.get("translation")?.at(0)?.as_f64() == Option.Some(1.5)
+    assert transform.get("rotation")?.len() == 4
+    assert (e1.get("sprite")?.get("asset")?.as_str() ?? "") == "player_texture"
+    let e2 = entities.at(2)?
+    assert (e2.get("id")?.as_str() ?? "") == "world"
+    let hierarchy = data.get("hierarchy")?
+    let roots = hierarchy.get("roots")?
+    assert roots.len() == 2
+    assert (roots.at(0)?.as_str() ?? "") == "player"
+    assert (roots.at(1)?.as_str() ?? "") == "world"
+    let groups = hierarchy.get("children")?
+    assert groups.len() == 1
+    assert (groups.at(0)?.get("parent")?.as_str() ?? "") == "player"
+    assert (groups.at(0)?.get("children")?.at(0)?.as_str() ?? "") == "child"
+
+    let text = run_with_input(["inspect"].to_vec(), SCENE_INSPECT)
+    assert text.exit_code == 0
+    assert text.stderr == ""
+    assert text.stdout == "scene 'MainScene' (format 1)\nentities: 3\nwarnings: 0\nentity child parent=player\nentity player name='Player'\n  transform translation=[1.5,2.0,-3.0] rotation=[0.0,0.0,0.0,1.0] scale=[2.0,2.0,2.0]\n  sprite asset=player_texture\nentity world\n  transform translation=[10.0,0.0,0.0] rotation=[0.0,0.0,0.6,0.8] scale=[1.0,1.0,1.0]\nroots: player, world\nchildren: player -> child\n"
+
+    // Deterministic repeat and flag placement.
+    assert run_with_input(["inspect", "--format", "json"].to_vec(), SCENE_INSPECT) == json
+    assert run_with_input(["--format", "json", "inspect"].to_vec(), SCENE_INSPECT) == json
+    assert run_with_input(["inspect"].to_vec(), SCENE_INSPECT) == text
+}
+
+test "inspect handles empty scenes and sorts hierarchy deterministically" {
+    let empty = run_with_input(["inspect"].to_vec(), "{\"version\":1,\"name\":\"Empty\",\"entities\":[]}")
+    assert empty.exit_code == 0
+    assert empty.stderr == ""
+    assert empty.stdout == "scene 'Empty' (format 1)\nentities: 0\nwarnings: 0\nroots: (none)\nchildren: (none)\n"
+
+    let empty_json = run_with_input(["inspect", "--format", "json"].to_vec(), "{\"version\":1,\"name\":\"Empty\",\"entities\":[]}")
+    assert empty_json.exit_code == 0
+    assert empty_json.stdout == "{\"success\":true,\"command\":\"inspect\",\"errors\":[],\"warnings\":[],\"data\":{\"format_version\":1,\"name\":\"Empty\",\"entity_count\":0,\"warning_count\":0,\"entities\":[],\"hierarchy\":{\"roots\":[],\"children\":[]}}}"
+
+    let hierarchy = run_with_input(["inspect"].to_vec(), SCENE_HIERARCHY)
+    assert hierarchy.exit_code == 0
+    assert hierarchy.stderr == ""
+    assert hierarchy.stdout == "scene 'H' (format 1)\nentities: 5\nwarnings: 0\nentity a parent=root\nentity m parent=root\nentity root\nentity solo\nentity z parent=root\nroots: root, solo\nchildren: root -> a, m, z\n"
+    assert run_with_input(["inspect"].to_vec(), SCENE_HIERARCHY) == hierarchy
+}
+
+test "inspect propagates warnings and rejects invalid input with exit 1" {
+    let warned = run_with_input(["inspect", "--format", "json"].to_vec(), SCENE_WITH_UNKNOWNS)
+    assert warned.exit_code == 0
+    assert warned.stderr == ""
+    let wv = std.json.Value.parse(warned.stdout)?
+    assert (wv.get("success")?.as_bool() ?? false)
+    assert wv.get("warnings")?.len() == 2
+    assert (wv.get("warnings")?.at(0)?.get("code")?.as_str() ?? "") == "UNKNOWN_FIELD"
+    assert (wv.get("warnings")?.at(1)?.get("code")?.as_str() ?? "") == "UNKNOWN_COMPONENT"
+    let wdata = wv.get("data")?
+    assert (wdata.get("warning_count")?.as_u64() ?? 99) == 2
+    assert (wdata.get("name")?.as_str() ?? "") == "WarnScene"
+
+    let warned_text = run_with_input(["inspect"].to_vec(), SCENE_WITH_UNKNOWNS)
+    assert warned_text.exit_code == 0
+    assert warned_text.stdout.starts_with("scene 'WarnScene' (format 1)\n")
+    assert warned_text.stderr == "warning [UNKNOWN_FIELD]: unknown field 'extra'\nwarning [UNKNOWN_COMPONENT]: unknown component 'Light'\n"
+
+    let malformed = run_with_input(["inspect", "--format", "json"].to_vec(), "{oops")
+    assert malformed.exit_code == 1
+    assert malformed.stderr == ""
+    let mv = std.json.Value.parse(malformed.stdout)?
+    assert !(mv.get("success")?.as_bool() ?? true)
+    assert (mv.get("command")?.as_str() ?? "") == "inspect"
+    assert mv.get("warnings")?.len() == 0
+    assert mv.get("data")?.len() == 0
+    let me = mv.get("errors")?.at(0)?
+    assert (me.get("code")?.as_str() ?? "") == "MALFORMED_JSON"
+    assert (me.get("severity")?.as_str() ?? "") == "error"
+    assert (me.get("context")?.get("file")?.as_str() ?? "") == "<stdin>"
+
+    let malformed_text = run_with_input(["inspect"].to_vec(), "{oops")
+    assert malformed_text.exit_code == 1
+    assert malformed_text.stdout == ""
+    assert malformed_text.stderr.starts_with("error [MALFORMED_JSON]: malformed JSON: ")
+
+    let invalid = run_with_input(["inspect", "--format", "json"].to_vec(), "{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"parent\":\"ghost\",\"components\":{}}]}")
+    assert invalid.exit_code == 1
+    let iv = std.json.Value.parse(invalid.stdout)?
+    let ie = iv.get("errors")?.at(0)?
+    assert (ie.get("code")?.as_str() ?? "") == "INVALID_PARENT"
+    assert (ie.get("context")?.get("field")?.as_str() ?? "") == "entities[0].parent"
+    assert (ie.get("context")?.get("entity")?.as_str() ?? "") == "a"
+}
+
+test "validate and inspect without input fail as usage errors" {
+    let validate_text = run(["validate"].to_vec())
+    assert validate_text.exit_code == 2
+    assert validate_text.stdout == ""
+    assert validate_text.stderr.contains("error [INVALID_ARGUMENT]: command 'validate' requires scene JSON input")
+    assert validate_text.stderr.contains("run_with_input")
+
+    let inspect_json = run(["inspect", "--format", "json"].to_vec())
+    assert inspect_json.exit_code == 2
+    assert inspect_json.stderr == ""
+    assert inspect_json.stdout == "{\"success\":false,\"command\":\"inspect\",\"errors\":[{\"code\":\"INVALID_ARGUMENT\",\"severity\":\"error\",\"message\":\"command 'inspect' requires scene JSON input\",\"suggestion\":\"Call run_with_input(args, input) with the scene JSON text; the native entry passes stdin or file content.\"}],\"warnings\":[],\"data\":{}}"
+    let v = std.json.Value.parse(inspect_json.stdout)?
+    assert !(v.get("success")?.as_bool() ?? true)
+    assert (v.get("errors")?.at(0)?.get("code")?.as_str() ?? "") == "INVALID_ARGUMENT"
+
+    let validate_json = run(["validate", "--format", "json"].to_vec())
+    assert validate_json.exit_code == 2
+    assert validate_json.stderr == ""
+    let vj = std.json.Value.parse(validate_json.stdout)?
+    assert !(vj.get("success")?.as_bool() ?? true)
+    assert (vj.get("command")?.as_str() ?? "") == "validate"
+    assert (vj.get("errors")?.at(0)?.get("code")?.as_str() ?? "") == "INVALID_ARGUMENT"
+    assert (vj.get("errors")?.at(0)?.get("message")?.as_str() ?? "") == "command 'validate' requires scene JSON input"
+    assert (vj.get("errors")?.at(0)?.get("suggestion")?.as_str() ?? "").contains("run_with_input")
+    assert vj.get("data")?.len() == 0
+
+    let strict_no_input = run(["validate", "--strict"].to_vec())
+    assert strict_no_input.exit_code == 2
+    assert strict_no_input.stderr.contains("requires scene JSON input")
+
+    let strict_before_command = run(["--strict", "validate", "--format", "json"].to_vec())
+    assert strict_before_command.exit_code == 2
+    let sv = std.json.Value.parse(strict_before_command.stdout)?
+    assert !(sv.get("success")?.as_bool() ?? true)
+    assert (sv.get("command")?.as_str() ?? "") == "validate"
+    assert (sv.get("errors")?.at(0)?.get("message")?.as_str() ?? "") == "command 'validate' requires scene JSON input"
+
+    // --strict is only valid for validate.
+    let strict_version = run(["version", "--strict"].to_vec())
+    assert strict_version.exit_code == 2
+    assert strict_version.stdout == ""
+    assert strict_version.stderr.contains("error [INVALID_ARGUMENT]: flag '--strict' is only valid for 'validate'")
+    let strict_inspect = run_with_input(["inspect", "--strict"].to_vec(), SCENE_VALID)
+    assert strict_inspect.exit_code == 2
+    assert strict_inspect.stdout == ""
+    assert strict_inspect.stderr.contains("flag '--strict' is only valid for 'validate'")
+
+    let dup_strict = run(["--strict", "--strict", "validate"].to_vec())
+    assert dup_strict.exit_code == 2
+    assert dup_strict.stderr.contains("duplicate --strict flag")
+
+    let strict_alone = run(["--strict"].to_vec())
+    assert strict_alone.exit_code == 2
+    assert strict_alone.stderr.contains("missing command")
+
+    // Provided empty input is a parse failure (exit 1), not a usage error.
+    let empty_input = run_with_input(["validate", "--format", "json"].to_vec(), "")
+    assert empty_input.exit_code == 1
+    let ev = std.json.Value.parse(empty_input.stdout)?
+    assert (ev.get("errors")?.at(0)?.get("code")?.as_str() ?? "") == "MALFORMED_JSON"
 }

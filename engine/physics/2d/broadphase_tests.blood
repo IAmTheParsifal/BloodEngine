@@ -1,0 +1,605 @@
+namespace physics2d
+
+fn bp_box(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Aabb2 {
+    Aabb2.from_min_max(math.Vec2.new(min_x, min_y), math.Vec2.new(max_x, max_y))
+}
+
+fn bp_lcg_next(state: u64) -> u64 {
+    (state * 1103515245u64 + 12345u64) % 2147483648u64
+}
+
+fn bp_contains_id(ids: Vec<u64>, id: u64) -> bool {
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bp_sorted_unique_ids(ids: Vec<u64>) -> bool {
+    let i = 0u64
+    while i < ids.len() {
+        if i > 0 && ids[i] <= ids[i - 1] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn bp_contains_pair(pairs: Vec<BroadphasePair2>, a: u64, b: u64) -> bool {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let low = 0u64
+    let high = pairs.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let p = pairs[mid]
+        if p.a == lo && p.b == hi {
+            return true
+        }
+        if p.a < lo || (p.a == lo && p.b < hi) {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    false
+}
+
+fn bp_sorted_unique_pairs(pairs: Vec<BroadphasePair2>) -> bool {
+    let i = 0u64
+    while i < pairs.len() {
+        let cur = pairs[i]
+        if cur.a >= cur.b {
+            return false
+        }
+        if i > 0 {
+            let prev = pairs[i - 1]
+            if cur.a < prev.a {
+                return false
+            }
+            if cur.a == prev.a && cur.b <= prev.b {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+fn bp_assert_candidates_superset(
+    grid: SpatialGrid2,
+    ids: Vec<u64>,
+    boxes: Vec<Aabb2>,
+) {
+    let pairs = grid.candidate_pairs()
+    assert bp_sorted_unique_pairs(pairs)
+    let n = ids.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1
+        while j < n {
+            if overlap_aabb2(boxes[i], boxes[j]) {
+                let a = ids[i]
+                let b = ids[j]
+                let lo = if a < b { a } else { b }
+                let hi = if a < b { b } else { a }
+                assert bp_contains_pair(pairs, lo, hi)
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn bp_assert_query_superset(
+    grid: SpatialGrid2,
+    ids: Vec<u64>,
+    boxes: Vec<Aabb2>,
+    query: Aabb2,
+) {
+    let found = grid.query_aabb(query)
+    assert bp_sorted_unique_ids(found)
+    let i = 0u64
+    while i < ids.len() {
+        if overlap_aabb2(boxes[i], query) {
+            assert bp_contains_id(found, ids[i])
+        }
+        i += 1
+    }
+}
+
+fn bp_assert_model(
+    grid: SpatialGrid2,
+    model: Map<u64, Aabb2>,
+) {
+    assert grid.len() == model.len()
+    let pairs = grid.candidate_pairs()
+    assert bp_sorted_unique_pairs(pairs)
+    let ids: Vec<u64> = model.keys_view().to_vec()
+    let i = 0u64
+    while i < pairs.len() {
+        let p = pairs[i]
+        assert model.contains(p.a)
+        assert model.contains(p.b)
+        i += 1
+    }
+    i = 0
+    while i < ids.len() {
+        let id = ids[i]
+        assert grid.contains(id)
+        let bi = model.get_cloned(id) ?? bp_box(0.0, 0.0, 0.0, 0.0)
+        let j = i + 1
+        while j < ids.len() {
+            let bj = model.get_cloned(ids[j]) ?? bp_box(0.0, 0.0, 0.0, 0.0)
+            if overlap_aabb2(bi, bj) {
+                let a = ids[i]
+                let b = ids[j]
+                let lo = if a < b { a } else { b }
+                let hi = if a < b { b } else { a }
+                assert bp_contains_pair(pairs, lo, hi)
+            }
+            j += 1
+        }
+        let found = grid.query_aabb(bi)
+        assert bp_sorted_unique_ids(found)
+        assert bp_contains_id(found, id)
+        i += 1
+    }
+}
+
+test "SpatialGrid2.new rejects invalid cell sizes and starts empty" {
+    assert SpatialGrid2.new(0.0).is_none()
+    assert SpatialGrid2.new(-1.0).is_none()
+    assert SpatialGrid2.new(std.f32.NAN).is_none()
+    assert SpatialGrid2.new(std.f32.INFINITY).is_none()
+    assert SpatialGrid2.new(std.f32.NEG_INFINITY).is_none()
+
+    let made = SpatialGrid2.new(0.5)
+    assert made.is_some()
+    if made is .Some(grid) {
+        assert grid.len() == 0
+        assert !grid.contains(0)
+        assert !grid.remove(0)
+        assert !grid.update(1, bp_box(0.0, 0.0, 1.0, 1.0))
+        assert grid.candidate_pairs().is_empty()
+        assert grid.query_aabb(bp_box(0.0, 0.0, 1.0, 1.0)).is_empty()
+    }
+}
+
+test "SpatialGrid2 insert, update, remove, contains, len and clear semantics" {
+    let made = SpatialGrid2.new(1.0)
+    assert made.is_some()
+    if made is .Some(grid) {
+        assert grid.insert(7, bp_box(0.0, 0.0, 1.0, 1.0))
+        assert grid.len() == 1
+        assert grid.contains(7)
+
+        // Duplicate insert is rejected and leaves the existing entry unchanged.
+        assert !grid.insert(7, bp_box(5.0, 5.0, 6.0, 6.0))
+        assert grid.len() == 1
+        assert bp_contains_id(grid.query_aabb(bp_box(0.5, 0.5, 0.5, 0.5)), 7)
+        assert !bp_contains_id(grid.query_aabb(bp_box(5.5, 5.5, 5.5, 5.5)), 7)
+
+        // Unknown updates and invalid AABBs are rejected without changing state.
+        assert !grid.update(8, bp_box(2.0, 2.0, 3.0, 3.0))
+        let inverted = Aabb2 {
+            min: math.Vec2.new(2.0, 0.0),
+            max: math.Vec2.new(1.0, 1.0),
+        }
+        let nan_box = Aabb2 {
+            min: math.Vec2.new(std.f32.NAN, 0.0),
+            max: math.Vec2.new(1.0, 1.0),
+        }
+        assert !grid.insert(9, inverted)
+        assert !grid.insert(9, nan_box)
+        assert !grid.update(7, inverted)
+        assert !grid.update(7, nan_box)
+        assert grid.len() == 1
+        assert grid.contains(7)
+        assert bp_contains_id(grid.query_aabb(bp_box(0.0, 0.0, 0.0, 0.0)), 7)
+
+        // Moving between far cells drops all old cell membership.
+        assert grid.update(7, bp_box(100.0, 100.0, 101.0, 101.0))
+        assert grid.len() == 1
+        assert !bp_contains_id(grid.query_aabb(bp_box(0.0, 0.0, 0.0, 0.0)), 7)
+        assert !bp_contains_id(grid.query_aabb(bp_box(1.0, 1.0, 1.0, 1.0)), 7)
+        assert bp_contains_id(grid.query_aabb(bp_box(100.0, 100.0, 100.5, 100.5)), 7)
+
+        assert grid.remove(7)
+        assert !grid.remove(7)
+        assert grid.len() == 0
+        assert !grid.contains(7)
+        assert grid.candidate_pairs().is_empty()
+        assert grid.query_aabb(bp_box(-100.0, -100.0, 200.0, 200.0)).is_empty()
+
+        assert grid.insert(1, bp_box(0.0, 0.0, 1.0, 1.0))
+        assert grid.insert(2, bp_box(2.0, 2.0, 3.0, 3.0))
+        grid.clear()
+        assert grid.len() == 0
+        assert !grid.contains(1)
+        assert !grid.contains(2)
+        assert grid.candidate_pairs().is_empty()
+        assert grid.query_aabb(bp_box(0.0, 0.0, 3.0, 3.0)).is_empty()
+
+        // Ids can be reused after remove/clear.
+        assert grid.insert(1, bp_box(0.0, 0.0, 1.0, 1.0))
+        assert grid.len() == 1
+
+        // Invalid queries return empty.
+        assert grid.query_aabb(inverted).is_empty()
+        assert grid.query_aabb(nan_box).is_empty()
+    }
+}
+
+test "SpatialGrid2 closed extents cover cell boundaries and negative coordinates" {
+    let made = SpatialGrid2.new(1.0)
+    assert made.is_some()
+    if made is .Some(grid) {
+        let ids: Vec<u64> = Vec.new()
+        let boxes: Vec<Aabb2> = Vec.new()
+
+        let b10 = bp_box(0.0, 0.0, 1.0, 1.0)
+        let b11 = bp_box(1.0, 1.0, 2.0, 2.0)
+        let b20 = bp_box(-1.0, -1.0, 0.0, 0.0)
+        let b30 = bp_box(-0.5, -0.5, -0.5, -0.5)
+        let b40 = bp_box(-1.0, -1.0, -1.0, -1.0)
+        let b50 = bp_box(0.0, 0.0, 0.0, 0.0)
+        let b60 = bp_box(2.0, 2.0, 2.0, 2.0)
+
+        ids.push(10); boxes.push(b10); assert grid.insert(10, b10)
+        ids.push(11); boxes.push(b11); assert grid.insert(11, b11)
+        ids.push(20); boxes.push(b20); assert grid.insert(20, b20)
+        ids.push(30); boxes.push(b30); assert grid.insert(30, b30)
+        ids.push(40); boxes.push(b40); assert grid.insert(40, b40)
+        ids.push(50); boxes.push(b50); assert grid.insert(50, b50)
+        ids.push(60); boxes.push(b60); assert grid.insert(60, b60)
+
+        bp_assert_candidates_superset(grid, ids, boxes)
+        let pairs = grid.candidate_pairs()
+        assert bp_sorted_unique_pairs(pairs)
+        // Touching at edges/corners across cell boundaries must be candidates.
+        assert bp_contains_pair(pairs, 10, 11)
+        assert bp_contains_pair(pairs, 10, 20)
+        assert bp_contains_pair(pairs, 10, 50)
+        assert bp_contains_pair(pairs, 11, 60)
+        assert bp_contains_pair(pairs, 20, 30)
+        assert bp_contains_pair(pairs, 20, 40)
+        assert bp_contains_pair(pairs, 20, 50)
+
+        bp_assert_query_superset(grid, ids, boxes, bp_box(1.0, 1.0, 1.0, 1.0))
+        bp_assert_query_superset(grid, ids, boxes, bp_box(-0.5, -0.5, -0.5, -0.5))
+        bp_assert_query_superset(grid, ids, boxes, bp_box(-1.0, -1.0, 2.0, 2.0))
+        bp_assert_query_superset(grid, ids, boxes, bp_box(0.5, 0.5, 1.5, 1.5))
+    }
+}
+
+test "SpatialGrid2 large objects are always paired and queryable" {
+    let made = SpatialGrid2.new(1.0)
+    assert made.is_some()
+    if made is .Some(grid) {
+        // 16x16 = 256 cells is the inclusive maximum; 17x17 = 289 becomes large.
+        assert grid.insert(1, bp_box(0.0, 0.0, 15.0, 15.0))
+        assert grid.insert(2, bp_box(0.0, 0.0, 16.0, 16.0))
+        assert grid.insert(3, bp_box(1000.0, 1000.0, 1001.0, 1001.0))
+        assert grid.insert(4, bp_box(5.0, 5.0, 5.0, 5.0))
+
+        let pairs = grid.candidate_pairs()
+        assert bp_sorted_unique_pairs(pairs)
+        assert bp_contains_pair(pairs, 1, 2)
+        assert bp_contains_pair(pairs, 2, 3)
+        assert bp_contains_pair(pairs, 2, 4)
+        assert bp_contains_pair(pairs, 1, 4)
+        assert !bp_contains_pair(pairs, 1, 3)
+
+        // A normal box far away is not returned for a far query; a large object is.
+        let far_query = grid.query_aabb(bp_box(1000.0, 1000.0, 1000.0, 1000.0))
+        assert bp_sorted_unique_ids(far_query)
+        assert bp_contains_id(far_query, 2)
+        assert bp_contains_id(far_query, 3)
+        assert !bp_contains_id(far_query, 1)
+
+        // The large object only touches cells near the origin; normal object 1 is excluded.
+        let near_query = grid.query_aabb(bp_box(14.0, 14.0, 14.0, 14.0))
+        assert bp_contains_id(near_query, 1)
+        assert bp_contains_id(near_query, 2)
+        assert !bp_contains_id(near_query, 3)
+
+        // A large query returns all object ids.
+        let all_query = grid.query_aabb(bp_box(0.0, 0.0, 16.0, 16.0))
+        assert bp_sorted_unique_ids(all_query)
+        assert all_query.len() == 4
+
+        // Updating a large object to a normal one removes it from the large list.
+        assert grid.update(2, bp_box(500.0, 500.0, 501.0, 501.0))
+        let after_shrink = grid.candidate_pairs()
+        assert bp_sorted_unique_pairs(after_shrink)
+        assert !bp_contains_pair(after_shrink, 2, 4)
+        assert !bp_contains_pair(after_shrink, 2, 3)
+        assert !bp_contains_id(grid.query_aabb(bp_box(1000.0, 1000.0, 1000.0, 1000.0)), 2)
+
+        // Updating a normal object to a large one removes its old cell membership.
+        assert grid.update(3, bp_box(0.0, 0.0, 30.0, 30.0))
+        let after_grow = grid.candidate_pairs()
+        assert bp_sorted_unique_pairs(after_grow)
+        assert bp_contains_pair(after_grow, 3, 1)
+        assert bp_contains_pair(after_grow, 3, 2)
+        assert bp_contains_pair(after_grow, 3, 4)
+        assert bp_contains_id(grid.query_aabb(bp_box(1000.0, 1000.0, 1000.0, 1000.0)), 3)
+
+        // Removing a large object drops it from pairs and queries.
+        assert grid.remove(3)
+        let after_remove = grid.candidate_pairs()
+        assert !bp_contains_pair(after_remove, 3, 1)
+        assert !bp_contains_id(grid.query_aabb(bp_box(1000.0, 1000.0, 1000.0, 1000.0)), 3)
+
+        // Extreme finite coordinates also fall back to large objects without trapping.
+        let huge_a = Aabb2 {
+            min: math.Vec2.new(1.0e30, 1.0e30),
+            max: math.Vec2.new(1.0e30, 1.0e30),
+        }
+        let huge_b = Aabb2 {
+            min: math.Vec2.new(1.0e30, 1.0e30),
+            max: math.Vec2.new(1.0e30, 1.0e30),
+        }
+        assert grid.insert(70, huge_a)
+        assert grid.insert(71, huge_b)
+        let huge_pairs = grid.candidate_pairs()
+        assert bp_sorted_unique_pairs(huge_pairs)
+        assert bp_contains_pair(huge_pairs, 70, 71)
+        assert bp_contains_id(grid.query_aabb(huge_a), 70)
+        assert bp_contains_id(grid.query_aabb(huge_a), 71)
+    }
+}
+
+test "SpatialGrid2 spread-out dataset matches brute force and reduces candidates" {
+    let made = SpatialGrid2.new(4.0)
+    assert made.is_some()
+    if made is .Some(grid) {
+        let ids: Vec<u64> = Vec.new()
+        let boxes: Vec<Aabb2> = Vec.new()
+        let s0 = 123456789u64
+        let n = 250u64
+        let i = 0u64
+        while i < n {
+            s0 = bp_lcg_next(s0)
+            let x = ((s0 / 65536u64) % 400u64).to_f32() - 200.0
+            s0 = bp_lcg_next(s0)
+            let y = ((s0 / 65536u64) % 400u64).to_f32() - 200.0
+            s0 = bp_lcg_next(s0)
+            let w = ((s0 / 65536u64) % 4u64).to_f32()
+            s0 = bp_lcg_next(s0)
+            let h = ((s0 / 65536u64) % 4u64).to_f32()
+            let id = i * 3u64 + 1u64
+            let box = bp_box(x, y, x + w, y + h)
+            ids.push(id)
+            boxes.push(box)
+            assert grid.insert(id, box)
+            i += 1
+        }
+        assert grid.len() == n
+
+        let pairs = grid.candidate_pairs()
+        assert bp_sorted_unique_pairs(pairs)
+        bp_assert_candidates_superset(grid, ids, boxes)
+
+        // Count true overlaps and check candidate count sits between overlaps and all pairs.
+        let true_overlaps = 0u64
+        i = 0
+        while i < n {
+            let j = i + 1
+            while j < n {
+                if overlap_aabb2(boxes[i], boxes[j]) {
+                    true_overlaps += 1
+                }
+                j += 1
+            }
+            i += 1
+        }
+        let all_pairs = n * (n - 1) / 2
+        assert pairs.len() >= true_overlaps
+        assert pairs.len() < all_pairs
+
+        // Query property on deterministic pseudo-random query boxes.
+        let q = 0u64
+        while q < 25 {
+            s0 = bp_lcg_next(s0)
+            let qx = ((s0 / 65536u64) % 440u64).to_f32() - 220.0
+            s0 = bp_lcg_next(s0)
+            let qy = ((s0 / 65536u64) % 440u64).to_f32() - 220.0
+            s0 = bp_lcg_next(s0)
+            let qw = ((s0 / 65536u64) % 40u64).to_f32()
+            s0 = bp_lcg_next(s0)
+            let qh = ((s0 / 65536u64) % 40u64).to_f32()
+            bp_assert_query_superset(grid, ids, boxes, bp_box(qx, qy, qx + qw, qy + qh))
+            q += 1
+        }
+
+        // Repeated calls and a reverse-insertion-order grid are identical.
+        let pairs_again = grid.candidate_pairs()
+        assert pairs_again.len() == pairs.len()
+        let m = 0u64
+        while m < pairs.len() {
+            assert pairs_again[m] == pairs[m]
+            m += 1
+        }
+
+        let made_rev = SpatialGrid2.new(4.0)
+        assert made_rev.is_some()
+        if made_rev is .Some(grid_rev) {
+            let k = n
+            while k > 0 {
+                k -= 1
+                assert grid_rev.insert(ids[k], boxes[k])
+            }
+            let pairs_rev = grid_rev.candidate_pairs()
+            assert pairs_rev.len() == pairs.len()
+            m = 0
+            while m < pairs.len() {
+                assert pairs_rev[m] == pairs[m]
+                m += 1
+            }
+        }
+    }
+}
+
+test "SpatialGrid2 dense cluster never drops overlaps" {
+    let made = SpatialGrid2.new(4.0)
+    assert made.is_some()
+    if made is .Some(grid) {
+        let ids: Vec<u64> = Vec.new()
+        let boxes: Vec<Aabb2> = Vec.new()
+        let s0 = 987654321u64
+        let n = 100u64
+        let i = 0u64
+        while i < n {
+            s0 = bp_lcg_next(s0)
+            let x = ((s0 / 65536u64) % 5u64).to_f32()
+            s0 = bp_lcg_next(s0)
+            let y = ((s0 / 65536u64) % 5u64).to_f32()
+            s0 = bp_lcg_next(s0)
+            let w = 5.0 + ((s0 / 65536u64) % 3u64).to_f32()
+            s0 = bp_lcg_next(s0)
+            let h = 5.0 + ((s0 / 65536u64) % 3u64).to_f32()
+            let id = i + 10u64
+            let box = bp_box(x, y, x + w, y + h)
+            ids.push(id)
+            boxes.push(box)
+            assert grid.insert(id, box)
+            i += 1
+        }
+        // Every box contains [4,5]x[4,5], so every pair truly overlaps.
+        i = 0
+        let true_overlaps = 0u64
+        while i < n {
+            let j = i + 1
+            while j < n {
+                if overlap_aabb2(boxes[i], boxes[j]) {
+                    true_overlaps += 1
+                }
+                j += 1
+            }
+            i += 1
+        }
+        let all_pairs = n * (n - 1) / 2
+        assert true_overlaps == all_pairs
+
+        let pairs = grid.candidate_pairs()
+        assert bp_sorted_unique_pairs(pairs)
+        assert pairs.len() >= true_overlaps
+        assert pairs.len() == all_pairs
+        bp_assert_candidates_superset(grid, ids, boxes)
+        bp_assert_query_superset(grid, ids, boxes, bp_box(4.5, 4.5, 4.5, 4.5))
+    }
+}
+
+test "SpatialGrid2 randomized updates and removes match a reference model" {
+    let made = SpatialGrid2.new(2.0)
+    assert made.is_some()
+    if made is .Some(grid) {
+        let model: Map<u64, Aabb2> = Map.new()
+        let s0 = 555666777u64
+        let step = 0u64
+        while step < 140 {
+            s0 = bp_lcg_next(s0)
+            let op = (s0 / 65536u64) % 10u64
+            s0 = bp_lcg_next(s0)
+            let id = 100u64 + ((s0 / 65536u64) % 45u64)
+            s0 = bp_lcg_next(s0)
+            let x = ((s0 / 65536u64) % 40u64).to_f32() - 20.0
+            s0 = bp_lcg_next(s0)
+            let y = ((s0 / 65536u64) % 40u64).to_f32() - 20.0
+            s0 = bp_lcg_next(s0)
+            let w = ((s0 / 65536u64) % 8u64).to_f32()
+            s0 = bp_lcg_next(s0)
+            let h = ((s0 / 65536u64) % 8u64).to_f32()
+            let box = bp_box(x, y, x + w, y + h)
+
+            if op < 4 {
+                if model.contains(id) {
+                    assert grid.update(id, box)
+                    model.insert(id, box)
+                } else {
+                    assert grid.insert(id, box)
+                    model.insert(id, box)
+                }
+            } else if op < 6 {
+                if model.contains(id) {
+                    assert grid.remove(id)
+                    let _ = model.remove(id)
+                } else {
+                    assert !grid.remove(id)
+                }
+            } else if op < 8 {
+                // Invalid duplicates/unknown updates leave the model and grid unchanged.
+                if model.contains(id) {
+                    assert !grid.insert(id, bp_box(100.0, 100.0, 101.0, 101.0))
+                } else {
+                    assert !grid.update(id, bp_box(100.0, 100.0, 101.0, 101.0))
+                }
+            } else {
+                // Force churn between far apart cells.
+                if model.contains(id) {
+                    let far = if step % 2 == 0 {
+                        bp_box(500.0, 500.0, 501.0, 501.0)
+                    } else {
+                        bp_box(-500.0, -500.0, -499.0, -499.0)
+                    }
+                    assert grid.update(id, far)
+                    model.insert(id, far)
+                }
+            }
+
+            assert grid.len() == model.len()
+            if step % 7 == 0 {
+                bp_assert_model(grid, model)
+                let query = bp_box(-6.0, -6.0, 6.0, 6.0)
+                let found = grid.query_aabb(query)
+                assert bp_sorted_unique_ids(found)
+                let qids: Vec<u64> = model.keys_view().to_vec()
+                let qi = 0u64
+                while qi < qids.len() {
+                    let qid = qids[qi]
+                    let qbox = model.get_cloned(qid) ?? bp_box(0.0, 0.0, 0.0, 0.0)
+                    if overlap_aabb2(qbox, query) {
+                        assert bp_contains_id(found, qid)
+                    }
+                    qi += 1
+                }
+            }
+            step += 1
+        }
+        bp_assert_model(grid, model)
+    }
+}
+
+test "SpatialGrid2 moved box drops stale cell pairs" {
+    let made = SpatialGrid2.new(1.0)
+    assert made.is_some()
+    if made is .Some(grid) {
+        assert grid.insert(1, bp_box(0.0, 0.0, 1.0, 1.0))
+        assert grid.insert(2, bp_box(0.0, 0.0, 1.0, 1.0))
+        let both = grid.candidate_pairs()
+        assert bp_contains_pair(both, 1, 2)
+
+        assert grid.update(2, bp_box(50.0, 50.0, 51.0, 51.0))
+        let moved = grid.candidate_pairs()
+        assert !bp_contains_pair(moved, 1, 2)
+        assert !bp_contains_id(grid.query_aabb(bp_box(0.0, 0.0, 1.0, 1.0)), 2)
+        assert bp_contains_id(grid.query_aabb(bp_box(50.0, 50.0, 51.0, 51.0)), 2)
+
+        // Move back; pair must reappear exactly once.
+        assert grid.update(2, bp_box(0.5, 0.5, 1.5, 1.5))
+        let back = grid.candidate_pairs()
+        assert bp_contains_pair(back, 1, 2)
+        assert bp_sorted_unique_pairs(back)
+        assert back.len() == 1
+        assert grid.remove(2)
+        let alone = grid.candidate_pairs()
+        assert alone.is_empty()
+    }
+}

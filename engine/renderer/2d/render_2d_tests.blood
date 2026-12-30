@@ -1,0 +1,321 @@
+namespace render_2d
+
+fn ndc_of(c: Camera2D, w: u32, h: u32, x: f32, y: f32) -> math.Vec3 fails { core.Error } {
+    Camera2D.world_to_ndc(c, w, h, math.Vec2 { x, y })?
+}
+
+fn expect_invalid(e: core.Error, field: str) -> () {
+    assert e.code == core.ErrorCode.InvalidArgument
+    match e.context.field {
+        Option.Some(f) => assert f == field,
+        Option.None => assert false,
+    }
+}
+
+test "render.camera2d default mapping center axes and depth" {
+    let c = Camera2D {}
+    assert c.center.x == 0.0
+    assert c.center.y == 0.0
+    assert c.ortho_height == DEFAULT_ORTHO_HEIGHT
+    assert c.near == -1.0
+    assert c.far == 1.0
+
+    // The default view matrix is the identity.
+    let view = c.view_matrix()?
+    let vp0 = math.Mat4.transform_point(view, math.Vec3 { x: 1.0, y: 2.0, z: 0.0 })
+    assert math.Vec3.approx_eq(vp0, math.Vec3 { x: 1.0, y: 2.0, z: 0.0 }, math.TOLERANCE)
+
+    // 800x600 default camera: 60 pixels per world unit, half extents 20/3 x 5.
+    let center = ndc_of(c, 800, 600, 0.0, 0.0)?
+    assert math.Vec3.approx_eq(center, math.Vec3 { x: 0.0, y: 0.0, z: 0.5 }, math.TOLERANCE)
+
+    // +X world is NDC +X; +Y world is NDC +Y (up); origin stays at the center.
+    let right = ndc_of(c, 800, 600, 1.0, 0.0)?
+    assert math.approx_eq(right.x, 0.15, math.TOLERANCE)
+    assert math.approx_eq(right.y, 0.0, math.TOLERANCE)
+    let up = ndc_of(c, 800, 600, 0.0, 1.0)?
+    assert math.approx_eq(up.x, 0.0, math.TOLERANCE)
+    assert math.approx_eq(up.y, 0.2, math.TOLERANCE)
+
+    // View rectangle corner maps to NDC (1, 1).
+    let corner = ndc_of(c, 800, 600, 20.0 / 3.0, 5.0)?
+    assert math.Vec3.approx_eq(corner, math.Vec3 { x: 1.0, y: 1.0, z: 0.5 }, 1.0e-5)
+
+    // world_to_ndc matches the view-projection matrix directly (ortho => w = 1).
+    let vp = c.view_projection(800, 600)?
+    let clip = math.Mat4.mul_vec4(vp, math.Vec4 { x: 1.0, y: 2.0, z: 0.0, w: 1.0 })
+    assert math.approx_eq(clip.x, 0.15, math.TOLERANCE)
+    assert math.approx_eq(clip.y, 0.4, math.TOLERANCE)
+    assert math.approx_eq(clip.w, 1.0, math.TOLERANCE)
+
+    // Depth convention: world z = -near -> 0, z = -far -> 1, z = 0 -> 0.5 with defaults.
+    let near_p = math.Mat4.transform_point(vp, math.Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    assert math.approx_eq(near_p.z, 0.0, math.TOLERANCE)
+    let far_p = math.Mat4.transform_point(vp, math.Vec3 { x: 0.0, y: 0.0, z: -1.0 })
+    assert math.approx_eq(far_p.z, 1.0, math.TOLERANCE)
+}
+
+test "render.camera2d center offset and ortho_height zoom" {
+    let c = Camera2D { center: math.Vec2 { x: 10.0, y: 20.0 }, ortho_height: 4.0 }
+    let view = c.view_matrix()?
+    let v0 = math.Mat4.transform_point(view, math.Vec3 { x: 10.0, y: 20.0, z: 0.0 })
+    assert math.Vec3.approx_eq(v0, math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, math.TOLERANCE)
+    let v1 = math.Mat4.transform_point(view, math.Vec3 { x: 12.0, y: 17.0, z: 0.0 })
+    assert math.Vec3.approx_eq(v1, math.Vec3 { x: 2.0, y: -3.0, z: 0.0 }, math.TOLERANCE)
+
+    // 100x100 viewport: half extents 2 x 2 around center.
+    let center = ndc_of(c, 100, 100, 10.0, 20.0)?
+    assert math.Vec3.approx_eq(center, math.Vec3 { x: 0.0, y: 0.0, z: 0.5 }, math.TOLERANCE)
+    let top_right = ndc_of(c, 100, 100, 12.0, 22.0)?
+    assert math.Vec3.approx_eq(top_right, math.Vec3 { x: 1.0, y: 1.0, z: 0.5 }, math.TOLERANCE)
+    let bottom_left = ndc_of(c, 100, 100, 8.0, 18.0)?
+    assert math.Vec3.approx_eq(bottom_left, math.Vec3 { x: -1.0, y: -1.0, z: 0.5 }, math.TOLERANCE)
+
+    // Halving ortho_height doubles NDC for the same world offset.
+    let zoomed = Camera2D { center: math.Vec2 { x: 10.0, y: 20.0 }, ortho_height: 2.0 }
+    let z = ndc_of(zoomed, 100, 100, 11.0, 20.0)?
+    assert math.approx_eq(z.x, 1.0, math.TOLERANCE)
+    assert math.approx_eq(z.y, 0.0, math.TOLERANCE)
+    let z_up = ndc_of(zoomed, 100, 100, 10.0, 21.0)?
+    assert math.approx_eq(z_up.y, 1.0, math.TOLERANCE)
+}
+
+test "render.camera2d near and far ortho depth limits" {
+    let c = Camera2D { ortho_height: 4.0, near: 0.5, far: 2.5 }
+    let vp = c.view_projection(400, 200)?
+    // Near plane is world z = -near, far plane is world z = -far.
+    let near_p = math.Mat4.transform_point(vp, math.Vec3 { x: 0.0, y: 0.0, z: -0.5 })
+    assert math.approx_eq(near_p.z, 0.0, math.TOLERANCE)
+    let far_p = math.Mat4.transform_point(vp, math.Vec3 { x: 0.0, y: 0.0, z: -2.5 })
+    assert math.approx_eq(far_p.z, 1.0, math.TOLERANCE)
+    let mid_p = math.Mat4.transform_point(vp, math.Vec3 { x: 0.0, y: 0.0, z: -1.5 })
+    assert math.approx_eq(mid_p.z, 0.5, math.TOLERANCE)
+
+    // Depth increases as world z decreases (further along the -Z view direction).
+    let a = math.Mat4.transform_point(vp, math.Vec3 { x: 0.0, y: 0.0, z: -0.75 })
+    let b = math.Mat4.transform_point(vp, math.Vec3 { x: 0.0, y: 0.0, z: -2.0 })
+    assert a.z > 0.0
+    assert b.z < 1.0
+    assert a.z < b.z
+}
+
+test "render.camera2d world screen mapping is top-left with +Y down" {
+    let c = Camera2D {}
+    // 800x600, ortho_height 10 -> 60 pixels per world unit.
+    let s_center = c.world_to_screen(800, 600, math.Vec2 { x: 0.0, y: 0.0 })?
+    assert math.Vec2.approx_eq(s_center, math.Vec2 { x: 400.0, y: 300.0 }, 0.001)
+    let s_right = c.world_to_screen(800, 600, math.Vec2 { x: 1.0, y: 0.0 })?
+    assert math.Vec2.approx_eq(s_right, math.Vec2 { x: 460.0, y: 300.0 }, 0.001)
+    // +Y world is up: screen y decreases.
+    let s_up = c.world_to_screen(800, 600, math.Vec2 { x: 0.0, y: 1.0 })?
+    assert math.Vec2.approx_eq(s_up, math.Vec2 { x: 400.0, y: 240.0 }, 0.001)
+
+    // Asymmetric point: world (-3, -2) -> screen (220, 420); axes are not swapped.
+    let s_asym = c.world_to_screen(800, 600, math.Vec2 { x: -3.0, y: -2.0 })?
+    assert math.Vec2.approx_eq(s_asym, math.Vec2 { x: 220.0, y: 420.0 }, 0.001)
+
+    // Consistent with view_projection followed by the NDC -> pixel mapping.
+    let ndc = ndc_of(c, 800, 600, -3.0, -2.0)?
+    let px = (ndc.x * 0.5 + 0.5) * 800.0
+    let py = (1.0 - (ndc.y * 0.5 + 0.5)) * 600.0
+    assert math.approx_eq(px, s_asym.x, 0.001)
+    assert math.approx_eq(py, s_asym.y, 0.001)
+
+    // Screen corners map to the world view rectangle corners (bottom-left world origin).
+    let top_left = c.screen_to_world(800, 600, math.Vec2 { x: 0.0, y: 0.0 })?
+    assert math.Vec2.approx_eq(top_left, math.Vec2 { x: 0.0 - 20.0 / 3.0, y: 5.0 }, 0.001)
+    let bottom_right = c.screen_to_world(800, 600, math.Vec2 { x: 800.0, y: 600.0 })?
+    assert math.Vec2.approx_eq(bottom_right, math.Vec2 { x: 20.0 / 3.0, y: -5.0 }, 0.001)
+
+    // Inverse points and round trips.
+    let w_asym = c.screen_to_world(800, 600, math.Vec2 { x: 220.0, y: 420.0 })?
+    assert math.Vec2.approx_eq(w_asym, math.Vec2 { x: -3.0, y: -2.0 }, 0.001)
+    let w_up = c.screen_to_world(800, 600, math.Vec2 { x: 400.0, y: 240.0 })?
+    assert math.Vec2.approx_eq(w_up, math.Vec2 { x: 0.0, y: 1.0 }, 0.001)
+
+    let world_pt = math.Vec2 { x: 7.5, y: 3.25 }
+    let screen_pt = c.world_to_screen(800, 600, world_pt)?
+    let world_back = c.screen_to_world(800, 600, screen_pt)?
+    assert math.Vec2.approx_eq(world_back, world_pt, 0.001)
+
+    let pixel_pt = math.Vec2 { x: 123.0, y: 457.0 }
+    let world_of_pixel = c.screen_to_world(800, 600, pixel_pt)?
+    let pixel_back = c.world_to_screen(800, 600, world_of_pixel)?
+    assert math.Vec2.approx_eq(pixel_back, pixel_pt, 0.001)
+
+    // Offset camera round trip.
+    let offset = Camera2D { center: math.Vec2 { x: -4.0, y: 7.0 }, ortho_height: 6.0 }
+    let p = math.Vec2 { x: 1.5, y: 9.25 }
+    let ps = offset.world_to_screen(640, 360, p)?
+    let pb = offset.screen_to_world(640, 360, ps)?
+    assert math.Vec2.approx_eq(pb, p, 0.001)
+
+    // Outside the viewport extrapolates without clamping.
+    let outside = c.world_to_screen(800, 600, math.Vec2 { x: 50.0, y: -40.0 })?
+    assert outside.x > 800.0
+    assert outside.y > 600.0
+    let back = c.screen_to_world(800, 600, outside)?
+    assert math.Vec2.approx_eq(back, math.Vec2 { x: 50.0, y: -40.0 }, 0.001)
+}
+
+test "render.camera2d resize keeps vertical ortho height and follows aspect" {
+    let c = Camera2D {}
+    let vs_wide = c.visible_size(1200, 600)?
+    let vs_square = c.visible_size(600, 600)?
+    assert math.Vec2.approx_eq(vs_wide, math.Vec2 { x: 20.0, y: 10.0 }, math.TOLERANCE)
+    assert math.Vec2.approx_eq(vs_square, math.Vec2 { x: 10.0, y: 10.0 }, math.TOLERANCE)
+
+    // Wider viewport at the same height: vertical NDC unchanged, horizontal NDC shrinks.
+    let y_wide = ndc_of(c, 1200, 600, 0.0, 5.0)?
+    let y_square = ndc_of(c, 600, 600, 0.0, 5.0)?
+    assert math.approx_eq(y_wide.y, 1.0, math.TOLERANCE)
+    assert math.approx_eq(y_square.y, 1.0, math.TOLERANCE)
+    let x_wide = ndc_of(c, 1200, 600, 5.0, 0.0)?
+    let x_square = ndc_of(c, 600, 600, 5.0, 0.0)?
+    assert math.approx_eq(x_wide.x, 0.5, math.TOLERANCE)
+    assert math.approx_eq(x_square.x, 1.0, math.TOLERANCE)
+
+    // Height change keeps the vertical world span: world y = +/-5 stays on the top/bottom edges.
+    let top = c.world_to_screen(800, 300, math.Vec2 { x: 0.0, y: 5.0 })?
+    assert math.Vec2.approx_eq(top, math.Vec2 { x: 400.0, y: 0.0 }, 0.001)
+    let bottom = c.world_to_screen(800, 300, math.Vec2 { x: 0.0, y: -5.0 })?
+    assert math.Vec2.approx_eq(bottom, math.Vec2 { x: 400.0, y: 300.0 }, 0.001)
+    // Horizontal span follows the new aspect: 30 px per unit, x = 5 -> px 550.
+    let side = c.world_to_screen(800, 300, math.Vec2 { x: 5.0, y: 0.0 })?
+    assert math.Vec2.approx_eq(side, math.Vec2 { x: 550.0, y: 150.0 }, 0.001)
+
+    // The world origin stays at the viewport center for any aspect.
+    let center = c.world_to_screen(333, 777, math.Vec2 { x: 0.0, y: 0.0 })?
+    assert math.Vec2.approx_eq(center, math.Vec2 { x: 166.5, y: 388.5 }, 0.001)
+}
+
+test "render.camera2d invalid inputs are rejected with actionable errors" {
+    let bad_zero = Camera2D { ortho_height: 0.0 }
+    let e0 = try {
+        let _m = bad_zero.projection_matrix(800, 600)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e0, "ortho_height")
+
+    let bad_negative = Camera2D { ortho_height: -2.0 }
+    let e1 = try {
+        let _m = bad_negative.view_projection(800, 600)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e1, "ortho_height")
+
+    let bad_nan = Camera2D { ortho_height: std.f32.NAN }
+    let e2 = try {
+        let _m = bad_nan.view_matrix()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e2, "ortho_height")
+
+    let bad_inf = Camera2D { ortho_height: std.f32.INFINITY }
+    let e3 = try {
+        let _s = bad_inf.visible_size(800, 600)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e3, "ortho_height")
+
+    let bad_center = Camera2D { center: math.Vec2 { x: std.f32.NAN, y: 0.0 } }
+    let e4 = try {
+        let _m = bad_center.view_matrix()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e4, "center")
+
+    let bad_center_inf = Camera2D { center: math.Vec2 { x: 0.0, y: std.f32.INFINITY } }
+    let e5 = try {
+        let _m = bad_center_inf.view_projection(800, 600)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e5, "center")
+
+    let bad_near = Camera2D { near: std.f32.NAN }
+    let e6 = try {
+        let _m = bad_near.view_projection(800, 600)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e6, "near")
+
+    let bad_far_inf = Camera2D { far: std.f32.INFINITY }
+    let e7 = try {
+        let _m = bad_far_inf.view_projection(800, 600)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e7, "far")
+
+    let equal_planes = Camera2D { near: 1.0, far: 1.0 }
+    let e8 = try {
+        let _m = equal_planes.projection_matrix(800, 600)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e8, "far")
+
+    let inverted_planes = Camera2D { near: 2.0, far: 1.0 }
+    let e9 = try {
+        let _m = inverted_planes.view_projection(800, 600)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e9, "far")
+
+    let c = Camera2D {}
+    let e10 = try {
+        let _m = c.projection_matrix(0, 600)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e10, "viewport_width")
+
+    let e11 = try {
+        let _m = c.view_projection(800, 0)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e11, "viewport_height")
+
+    let e12 = try {
+        let _m = c.view_projection(0, 0)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e12, "viewport_width")
+
+    let e13 = try {
+        let _s = c.visible_size(0, 600)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e13, "viewport_width")
+
+    let e14 = try {
+        let _p = c.world_to_screen(0, 600, math.Vec2 { x: 0.0, y: 0.0 })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e14, "viewport_width")
+
+    let e15 = try {
+        let _p = c.screen_to_world(800, 0, math.Vec2 { x: 0.0, y: 0.0 })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e15, "viewport_height")
+
+    let e16 = try {
+        let _n = c.world_to_ndc(800, 600, math.Vec2 { x: std.f32.NAN, y: 0.0 })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e16, "world")
+
+    let e17 = try {
+        let _p = c.world_to_screen(800, 600, math.Vec2 { x: 0.0, y: std.f32.INFINITY })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e17, "world")
+
+    let e18 = try {
+        let _p = c.screen_to_world(800, 600, math.Vec2 { x: 0.0, y: std.f32.NAN })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_invalid(e18, "screen")
+
+    // A valid camera still works after the rejected attempts.
+    let ok = c.world_to_screen(800, 600, math.Vec2 { x: 0.0, y: 0.0 })?
+    assert math.Vec2.approx_eq(ok, math.Vec2 { x: 400.0, y: 300.0 }, 0.001)
+}
