@@ -1,0 +1,208 @@
+namespace physics3d
+
+/// 3D ray. `direction` need not be unit length; queries normalize it internally.
+@derive(Copy, Show)
+pub struct Ray3 {
+    pub origin: math.Vec3,
+    pub direction: math.Vec3,
+}
+
+pub fn Ray3.new(origin: math.Vec3, direction: math.Vec3) -> Ray3 {
+    Ray3 { origin, direction }
+}
+
+/// Surface hit. `distance` is in world units along the normalized ray direction (0..max_distance).
+/// `normal` is the outward unit normal of the shape at `point`.
+@derive(Copy, Show)
+pub struct RayHit3 {
+    pub distance: f32,
+    pub point: math.Vec3,
+    pub normal: math.Vec3,
+}
+
+fn finite_vec3(v: math.Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+fn finite_aabb3(box: Aabb3) -> bool {
+    finite_vec3(box.min) && finite_vec3(box.max)
+}
+
+/// Slab raycast against a closed AABB.
+/// Returns the first entry hit outside the box; if the origin is inside or on the box,
+/// returns the first forward exit surface hit (distance 0 when leaving from the surface).
+/// Zero-length/non-finite directions, non-finite inputs, negative/NaN cutoffs, or no hit
+/// in `[0, max_distance]` return None. On an exact edge/corner tie the x, then y, then z
+/// face normal wins.
+pub fn raycast_aabb3(ray: Ray3, box: Aabb3, max_distance: f32) -> Option<RayHit3> {
+    if max_distance < 0.0 || std.f32.is_nan(max_distance) {
+        return Option.None
+    }
+    if !finite_vec3(ray.origin) || !finite_vec3(ray.direction) || !finite_aabb3(box) {
+        return Option.None
+    }
+    let dir = match math.Vec3.normalized(ray.direction) {
+        Option.Some(d) => d,
+        Option.None => return Option.None,
+    }
+
+    let t_near = std.f32.NEG_INFINITY
+    let t_far = std.f32.INFINITY
+    let near_normal = math.Vec3.zero()
+    let far_normal = math.Vec3.zero()
+
+    if dir.x == 0.0 {
+        if ray.origin.x < box.min.x || ray.origin.x > box.max.x {
+            return Option.None
+        }
+    } else {
+        let inv = 1.0 / dir.x
+        let a = (box.min.x - ray.origin.x) * inv
+        let b = (box.max.x - ray.origin.x) * inv
+        let lo = std.f32.min(a, b)
+        let hi = std.f32.max(a, b)
+        if lo > t_near {
+            t_near = lo
+            near_normal = if dir.x > 0.0 { math.Vec3.new(-1.0, 0.0, 0.0) } else { math.Vec3.new(1.0, 0.0, 0.0) }
+        }
+        if hi < t_far {
+            t_far = hi
+            far_normal = if dir.x > 0.0 { math.Vec3.new(1.0, 0.0, 0.0) } else { math.Vec3.new(-1.0, 0.0, 0.0) }
+        }
+    }
+
+    if dir.y == 0.0 {
+        if ray.origin.y < box.min.y || ray.origin.y > box.max.y {
+            return Option.None
+        }
+    } else {
+        let inv = 1.0 / dir.y
+        let a = (box.min.y - ray.origin.y) * inv
+        let b = (box.max.y - ray.origin.y) * inv
+        let lo = std.f32.min(a, b)
+        let hi = std.f32.max(a, b)
+        if lo > t_near {
+            t_near = lo
+            near_normal = if dir.y > 0.0 { math.Vec3.new(0.0, -1.0, 0.0) } else { math.Vec3.new(0.0, 1.0, 0.0) }
+        }
+        if hi < t_far {
+            t_far = hi
+            far_normal = if dir.y > 0.0 { math.Vec3.new(0.0, 1.0, 0.0) } else { math.Vec3.new(0.0, -1.0, 0.0) }
+        }
+    }
+
+    if dir.z == 0.0 {
+        if ray.origin.z < box.min.z || ray.origin.z > box.max.z {
+            return Option.None
+        }
+    } else {
+        let inv = 1.0 / dir.z
+        let a = (box.min.z - ray.origin.z) * inv
+        let b = (box.max.z - ray.origin.z) * inv
+        let lo = std.f32.min(a, b)
+        let hi = std.f32.max(a, b)
+        if lo > t_near {
+            t_near = lo
+            near_normal = if dir.z > 0.0 { math.Vec3.new(0.0, 0.0, -1.0) } else { math.Vec3.new(0.0, 0.0, 1.0) }
+        }
+        if hi < t_far {
+            t_far = hi
+            far_normal = if dir.z > 0.0 { math.Vec3.new(0.0, 0.0, 1.0) } else { math.Vec3.new(0.0, 0.0, -1.0) }
+        }
+    }
+
+    if t_near > t_far || t_far < 0.0 {
+        return Option.None
+    }
+    if t_near <= 0.0 {
+        if t_far > max_distance {
+            return Option.None
+        }
+        Option.Some(RayHit3 {
+            distance: t_far,
+            point: math.Vec3.add(ray.origin, math.Vec3.scale(dir, t_far)),
+            normal: far_normal,
+        })
+    } else {
+        if t_near > max_distance {
+            return Option.None
+        }
+        Option.Some(RayHit3 {
+            distance: t_near,
+            point: math.Vec3.add(ray.origin, math.Vec3.scale(dir, t_near)),
+            normal: near_normal,
+        })
+    }
+}
+
+/// Raycast against a closed sphere. Radius <= 0 is not a valid ray target.
+/// Semantics match `raycast_aabb3`: unit-distance output, first entry hit outside,
+/// first forward exit hit when starting inside or on the boundary, normal points outward.
+/// A discriminant within `math.TOLERANCE` below zero is treated as a tangent hit.
+pub fn raycast_sphere3(ray: Ray3, sphere: Sphere3, max_distance: f32) -> Option<RayHit3> {
+    if max_distance < 0.0 || std.f32.is_nan(max_distance) {
+        return Option.None
+    }
+    if !(sphere.radius > 0.0) || !std.f32.is_finite(sphere.radius) || !finite_vec3(sphere.center) {
+        return Option.None
+    }
+    if !finite_vec3(ray.origin) || !finite_vec3(ray.direction) {
+        return Option.None
+    }
+    let dir = match math.Vec3.normalized(ray.direction) {
+        Option.Some(d) => d,
+        Option.None => return Option.None,
+    }
+
+    let oc = math.Vec3.sub(ray.origin, sphere.center)
+    let b = math.Vec3.dot(oc, dir)
+    let c = math.Vec3.dot(oc, oc) - sphere.radius * sphere.radius
+    let discriminant = b * b - c
+    if discriminant < 0.0 - math.TOLERANCE {
+        return Option.None
+    }
+    let root = std.f32.sqrt(std.f32.max(discriminant, 0.0))
+    let t0 = -b - root
+    let t1 = -b + root
+    if t1 < 0.0 {
+        return Option.None
+    }
+    let t = if t0 <= 0.0 { t1 } else { t0 }
+    if t > max_distance {
+        return Option.None
+    }
+    let point = math.Vec3.add(ray.origin, math.Vec3.scale(dir, t))
+    let normal = math.Vec3.normalized(math.Vec3.sub(point, sphere.center)) ?? math.Vec3.zero()
+    Option.Some(RayHit3 { distance: t, point, normal })
+}
+
+/// Deterministic nearest-hit fold across shapes: ignores None and negative/non-finite
+/// distances, prefers the smallest non-negative distance, and keeps `a` on an exact tie.
+pub fn nearest_hit3(a: Option<RayHit3>, b: Option<RayHit3>) -> Option<RayHit3> {
+    let a_ok = match a {
+        Option.Some(h) => std.f32.is_finite(h.distance) && h.distance >= 0.0,
+        Option.None => false,
+    }
+    let b_ok = match b {
+        Option.Some(h) => std.f32.is_finite(h.distance) && h.distance >= 0.0,
+        Option.None => false,
+    }
+    if !a_ok {
+        if b_ok {
+            return b
+        }
+        return Option.None
+    }
+    if !b_ok {
+        return a
+    }
+    if a is .Some(ha) {
+        if b is .Some(hb) {
+            if hb.distance < ha.distance {
+                return b
+            }
+            return a
+        }
+    }
+    Option.None
+}

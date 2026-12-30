@@ -10,9 +10,20 @@ test "error codes render stable strings" {
     assert ErrorCode.MalformedField.as_str() == "MALFORMED_FIELD"
     assert ErrorCode.UnknownField.as_str() == "UNKNOWN_FIELD"
     assert ErrorCode.UnknownComponent.as_str() == "UNKNOWN_COMPONENT"
+    assert ErrorCode.MalformedJson.as_str() == "MALFORMED_JSON"
     assert ErrorCode.CycleDetected.as_str() == "CYCLE_DETECTED"
     assert ErrorCode.InvalidParent.as_str() == "INVALID_PARENT"
     assert ErrorCode.AssetNotFound.as_str() == "ASSET_NOT_FOUND"
+    assert ErrorCode.PlatformInitFailed.as_str() == "PLATFORM_INIT_FAILED"
+    assert ErrorCode.PlatformAlreadyInitialized.as_str() == "PLATFORM_ALREADY_INITIALIZED"
+    assert ErrorCode.WindowCreateFailed.as_str() == "WINDOW_CREATE_FAILED"
+    assert ErrorCode.InvalidState.as_str() == "INVALID_STATE"
+    assert ErrorCode.DeviceLost.as_str() == "DEVICE_LOST"
+    assert ErrorCode.OutOfMemory.as_str() == "OUT_OF_MEMORY"
+    assert ErrorCode.ShaderLoadFailed.as_str() == "SHADER_LOAD_FAILED"
+    assert ErrorCode.GpuDeviceCreateFailed.as_str() == "GPU_DEVICE_CREATE_FAILED"
+    assert ErrorCode.SurfaceAttachFailed.as_str() == "SURFACE_ATTACH_FAILED"
+    assert ErrorCode.ResourceCreationFailed.as_str() == "RESOURCE_CREATION_FAILED"
 }
 
 test "error carries code, message, optional context and suggestion" {

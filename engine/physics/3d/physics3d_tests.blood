@@ -1,0 +1,525 @@
+namespace physics3d
+
+fn approx_f(a: f32, b: f32) -> bool {
+    math.approx_eq(a, b, math.TOLERANCE)
+}
+
+fn approx3(a: math.Vec3, b: math.Vec3) -> bool {
+    math.Vec3.approx_eq(a, b, math.TOLERANCE)
+}
+
+fn box3(
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+) -> Aabb3 {
+    Aabb3.from_min_max(
+        math.Vec3.new(min_x, min_y, min_z),
+        math.Vec3.new(max_x, max_y, max_z),
+    )
+}
+
+fn hit3(distance: f32, marker: f32) -> Option<RayHit3> {
+    Option.Some(RayHit3 {
+        distance,
+        point: math.Vec3.new(marker, 0.0, 0.0),
+        normal: math.Vec3.new(1.0, 0.0, 0.0),
+    })
+}
+
+test "Aabb3 constructors normalize corners and preserve degenerate extents" {
+    let a = Aabb3.from_min_max(math.Vec3.new(4.0, 5.0, 6.0), math.Vec3.new(1.0, -2.0, 3.0))
+    assert approx3(a.min, math.Vec3.new(1.0, -2.0, 3.0))
+    assert approx3(a.max, math.Vec3.new(4.0, 5.0, 6.0))
+
+    let b = Aabb3.from_center_half_extents(
+        math.Vec3.new(2.0, 3.0, 4.0),
+        math.Vec3.new(-2.0, 1.0, -1.0),
+    )
+    assert approx3(b.min, math.Vec3.new(0.0, 2.0, 3.0))
+    assert approx3(b.max, math.Vec3.new(4.0, 4.0, 5.0))
+
+    let point = Aabb3.from_center_half_extents(math.Vec3.new(1.0, 1.0, 1.0), math.Vec3.zero())
+    assert approx3(point.min, math.Vec3.new(1.0, 1.0, 1.0))
+    assert approx3(point.max, math.Vec3.new(1.0, 1.0, 1.0))
+}
+
+test "overlap_aabb3 handles separated, touching, contained, identical and degenerate boxes" {
+    let base = box3(0.0, 0.0, 0.0, 2.0, 2.0, 2.0)
+    assert !overlap_aabb3(base, box3(3.0, 0.0, 0.0, 4.0, 2.0, 2.0))
+    assert !overlap_aabb3(base, box3(0.0, 3.0, 0.0, 2.0, 4.0, 2.0))
+    assert !overlap_aabb3(base, box3(0.0, 0.0, 3.0, 2.0, 2.0, 4.0))
+    assert !overlap_aabb3(base, box3(3.0, 3.0, 3.0, 4.0, 4.0, 4.0))
+
+    // Closed sets: touching faces, edges and corners count as overlap.
+    assert overlap_aabb3(base, box3(2.0, 0.0, 0.0, 4.0, 2.0, 2.0))
+    assert overlap_aabb3(base, box3(-2.0, 0.0, 0.0, 0.0, 2.0, 2.0))
+    assert overlap_aabb3(base, box3(0.0, 2.0, 0.0, 2.0, 4.0, 2.0))
+    assert overlap_aabb3(base, box3(0.0, 0.0, 2.0, 2.0, 2.0, 4.0))
+    assert overlap_aabb3(base, box3(2.0, 2.0, 0.5, 3.0, 3.0, 1.5))
+    assert overlap_aabb3(base, box3(2.0, 2.0, 2.0, 3.0, 3.0, 3.0))
+    assert overlap_aabb3(base, box3(0.5, 0.5, 0.5, 1.5, 1.5, 1.5))
+    assert overlap_aabb3(base, box3(-1.0, -1.0, -1.0, 3.0, 3.0, 3.0))
+    assert overlap_aabb3(base, base)
+
+    let point_inside = box3(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    let point_face = box3(2.0, 1.0, 1.0, 2.0, 1.0, 1.0)
+    let point_corner = box3(2.0, 2.0, 2.0, 2.0, 2.0, 2.0)
+    let point_outside = box3(2.5, 1.0, 1.0, 2.5, 1.0, 1.0)
+    assert overlap_aabb3(base, point_inside)
+    assert overlap_aabb3(base, point_face)
+    assert overlap_aabb3(base, point_corner)
+    assert !overlap_aabb3(base, point_outside)
+    assert overlap_aabb3(point_inside, base)
+    assert overlap_aabb3(point_inside, point_inside)
+    assert !overlap_aabb3(point_inside, point_outside)
+
+    let plane = box3(1.0, 0.0, 0.0, 1.0, 2.0, 2.0)
+    assert overlap_aabb3(base, plane)
+    assert !overlap_aabb3(base, box3(3.0, 0.0, 0.0, 3.0, 2.0, 2.0))
+}
+
+test "overlap_sphere3 handles touching, separation, containment, concentric and radii" {
+    let unit = Sphere3.new(math.Vec3.zero(), 1.0)
+    assert overlap_sphere3(unit, Sphere3.new(math.Vec3.new(2.0, 0.0, 0.0), 1.0))
+    assert !overlap_sphere3(unit, Sphere3.new(math.Vec3.new(2.001, 0.0, 0.0), 1.0))
+    assert overlap_sphere3(unit, Sphere3.new(math.Vec3.new(0.0, 0.0, 2.0), 1.0))
+    assert overlap_sphere3(unit, Sphere3.new(math.Vec3.new(1.5, 0.0, 0.0), 1.0))
+    assert overlap_sphere3(unit, Sphere3.new(math.Vec3.zero(), 3.0))
+    assert overlap_sphere3(unit, Sphere3.new(math.Vec3.zero(), 1.0))
+    assert overlap_sphere3(unit, Sphere3.new(math.Vec3.new(10.0, 0.0, 0.0), 20.0))
+
+    let point = Sphere3.new(math.Vec3.new(1.0, 0.0, 0.0), 0.0)
+    assert overlap_sphere3(unit, point)
+    assert overlap_sphere3(point, unit)
+    assert overlap_sphere3(point, point)
+    assert !overlap_sphere3(unit, Sphere3.new(math.Vec3.new(1.1, 0.0, 0.0), 0.0))
+    assert overlap_sphere3(Sphere3.new(math.Vec3.zero(), 0.0), Sphere3.new(math.Vec3.zero(), 0.0))
+    assert !overlap_sphere3(unit, Sphere3.new(math.Vec3.new(1.0, 0.0, 0.0), -0.5))
+    assert !overlap_sphere3(Sphere3.new(math.Vec3.zero(), -1.0), Sphere3.new(math.Vec3.zero(), 3.0))
+}
+
+test "overlap_aabb_sphere3 handles inside, faces, edges, corners, points and negative radius" {
+    let base = box3(0.0, 0.0, 0.0, 2.0, 2.0, 2.0)
+
+    // Sphere center inside the box, including zero radius and negative radius.
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(1.0, 1.0, 1.0), 0.1))
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(1.0, 1.0, 1.0), 0.0))
+    assert !overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(1.0, 1.0, 1.0), -0.5))
+
+    // Center on a face, edge and corner counts at radius 0.
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(0.0, 0.0, 0.0), 0.0))
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(1.0, 2.0, 1.0), 0.0))
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(2.0, 2.0, 2.0), 0.5))
+
+    // Outside on a face normal: touching at exactly radius 1.
+    assert !overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(3.0, 1.0, 1.0), 0.999))
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(3.0, 1.0, 1.0), 1.0))
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(3.0, 1.0, 1.0), 1.1))
+    assert !overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(-1.0, 1.0, 1.0), 0.0))
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(-1.0, 1.0, 1.0), 1.0))
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(1.0, 1.0, 4.0), 2.0))
+    assert !overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(1.0, 1.0, 4.0), 1.5))
+
+    // Outside near an edge (distance squared 2) and a corner (distance squared 3).
+    assert !overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(3.0, 3.0, 2.0), 1.0))
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(3.0, 3.0, 2.0), 1.5))
+    assert !overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(3.0, 3.0, 3.0), 1.0))
+    assert overlap_aabb_sphere3(base, Sphere3.new(math.Vec3.new(3.0, 3.0, 3.0), 2.0))
+
+    // Zero-extent point box against a sphere.
+    let point_box = box3(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    assert overlap_aabb_sphere3(point_box, Sphere3.new(math.Vec3.new(1.0, 1.0, 1.0), 0.0))
+    assert overlap_aabb_sphere3(point_box, Sphere3.new(math.Vec3.new(2.0, 1.0, 1.0), 1.0))
+    assert !overlap_aabb_sphere3(point_box, Sphere3.new(math.Vec3.new(2.0, 1.0, 1.0), 0.999))
+}
+
+test "raycast_aabb3 returns entry hits and outward normals on all six faces" {
+    let target = box3(2.0, 1.0, 1.0, 4.0, 3.0, 3.0)
+
+    let neg_x = raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 2.0, 2.0), math.Vec3.new(10.0, 0.0, 0.0)), target, 10.0)
+    assert neg_x.is_some()
+    if neg_x is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx3(h.point, math.Vec3.new(2.0, 2.0, 2.0))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+
+    let pos_x = raycast_aabb3(Ray3.new(math.Vec3.new(6.0, 2.0, 2.0), math.Vec3.new(-3.0, 0.0, 0.0)), target, 10.0)
+    assert pos_x.is_some()
+    if pos_x is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx3(h.point, math.Vec3.new(4.0, 2.0, 2.0))
+        assert approx3(h.normal, math.Vec3.new(1.0, 0.0, 0.0))
+    }
+
+    let neg_y = raycast_aabb3(Ray3.new(math.Vec3.new(3.0, 0.0, 2.0), math.Vec3.new(0.0, 5.0, 0.0)), target, 10.0)
+    assert neg_y.is_some()
+    if neg_y is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx3(h.point, math.Vec3.new(3.0, 1.0, 2.0))
+        assert approx3(h.normal, math.Vec3.new(0.0, -1.0, 0.0))
+    }
+
+    let pos_y = raycast_aabb3(Ray3.new(math.Vec3.new(3.0, 5.0, 2.0), math.Vec3.new(0.0, -1.0, 0.0)), target, 10.0)
+    assert pos_y.is_some()
+    if pos_y is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx3(h.point, math.Vec3.new(3.0, 3.0, 2.0))
+        assert approx3(h.normal, math.Vec3.new(0.0, 1.0, 0.0))
+    }
+
+    let neg_z = raycast_aabb3(Ray3.new(math.Vec3.new(3.0, 2.0, 0.0), math.Vec3.new(0.0, 0.0, 7.0)), target, 10.0)
+    assert neg_z.is_some()
+    if neg_z is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx3(h.point, math.Vec3.new(3.0, 2.0, 1.0))
+        assert approx3(h.normal, math.Vec3.new(0.0, 0.0, -1.0))
+    }
+
+    let pos_z = raycast_aabb3(Ray3.new(math.Vec3.new(3.0, 2.0, 5.0), math.Vec3.new(0.0, 0.0, -1.0)), target, 10.0)
+    assert pos_z.is_some()
+    if pos_z is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx3(h.point, math.Vec3.new(3.0, 2.0, 3.0))
+        assert approx3(h.normal, math.Vec3.new(0.0, 0.0, 1.0))
+    }
+}
+
+test "raycast_aabb3 handles diagonal direction, misses, parallels, behind and zero direction" {
+    let target = box3(2.0, 1.0, 1.0, 4.0, 3.0, 3.0)
+
+    // Non-unit diagonal: distance is in world units along the normalized direction.
+    let diag_box = box3(1.0, 0.5, 0.5, 2.0, 3.0, 3.0)
+    let diag = raycast_aabb3(Ray3.new(math.Vec3.zero(), math.Vec3.new(1.0, 2.0, 2.0)), diag_box, 5.0)
+    assert diag.is_some()
+    if diag is .Some(h) {
+        assert approx_f(h.distance, 3.0)
+        assert approx3(h.point, math.Vec3.new(1.0, 2.0, 2.0))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+
+    // Parallel rays outside each cross-section axis.
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 5.0, 2.0), math.Vec3.new(1.0, 0.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 2.0, 5.0), math.Vec3.new(1.0, 0.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(5.0, 0.0, 2.0), math.Vec3.new(0.0, 1.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(5.0, 2.0, 0.0), math.Vec3.new(0.0, 0.0, 1.0)), target, 10.0).is_none()
+
+    // Pointing away and passing above the box on a 3D diagonal.
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 2.0, 2.0), math.Vec3.new(-1.0, 0.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(6.0, 2.0, 2.0), math.Vec3.new(1.0, 0.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 0.0, 2.0), math.Vec3.new(1.0, 2.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 2.0, 2.0), math.Vec3.new(1.0, 0.0, 0.0)), box3(2.0, 5.0, 1.0, 4.0, 6.0, 3.0), 10.0).is_none()
+
+    // Zero-length directions miss even when starting inside.
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 2.0, 2.0), math.Vec3.zero()), target, 10.0).is_none()
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(3.0, 2.0, 2.0), math.Vec3.zero()), target, 10.0).is_none()
+}
+
+test "raycast_aabb3 handles inside, boundary, exit ties and degenerate boxes" {
+    let target = box3(0.0, 0.0, 0.0, 2.0, 2.0, 2.0)
+
+    let inside = raycast_aabb3(Ray3.new(math.Vec3.new(0.5, 0.5, 0.5), math.Vec3.new(1.0, 0.0, 0.0)), target, 5.0)
+    assert inside.is_some()
+    if inside is .Some(h) {
+        assert approx_f(h.distance, 1.5)
+        assert approx3(h.point, math.Vec3.new(2.0, 0.5, 0.5))
+        assert approx3(h.normal, math.Vec3.new(1.0, 0.0, 0.0))
+    }
+
+    let center = raycast_aabb3(Ray3.new(math.Vec3.new(1.0, 1.0, 1.0), math.Vec3.new(0.0, 0.0, 1.0)), target, 5.0)
+    assert center.is_some()
+    if center is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx3(h.point, math.Vec3.new(1.0, 1.0, 2.0))
+        assert approx3(h.normal, math.Vec3.new(0.0, 0.0, 1.0))
+    }
+
+    // Corner exit tie picks the x face deterministically.
+    let corner = raycast_aabb3(Ray3.new(math.Vec3.new(1.0, 1.0, 1.0), math.Vec3.new(1.0, 1.0, 1.0)), target, 5.0)
+    assert corner.is_some()
+    if corner is .Some(h) {
+        assert approx_f(h.distance, std.f32.sqrt(3.0))
+        assert approx3(h.point, math.Vec3.new(2.0, 2.0, 2.0))
+        assert approx3(h.normal, math.Vec3.new(1.0, 0.0, 0.0))
+    }
+
+    // Edge exit tie: y face beats z face, x face beats y face.
+    let yz_edge = raycast_aabb3(Ray3.new(math.Vec3.new(1.0, 0.5, 0.5), math.Vec3.new(0.0, 1.0, 1.0)), target, 5.0)
+    assert yz_edge.is_some()
+    if yz_edge is .Some(h) {
+        assert approx_f(h.distance, 1.5 * std.f32.sqrt(2.0))
+        assert approx3(h.point, math.Vec3.new(1.0, 2.0, 2.0))
+        assert approx3(h.normal, math.Vec3.new(0.0, 1.0, 0.0))
+    }
+
+    let xy_edge = raycast_aabb3(Ray3.new(math.Vec3.new(0.5, 0.5, 1.0), math.Vec3.new(1.0, 1.0, 0.0)), target, 5.0)
+    assert xy_edge.is_some()
+    if xy_edge is .Some(h) {
+        assert approx_f(h.distance, 1.5 * std.f32.sqrt(2.0))
+        assert approx3(h.point, math.Vec3.new(2.0, 2.0, 1.0))
+        assert approx3(h.normal, math.Vec3.new(1.0, 0.0, 0.0))
+    }
+
+    // Entry tie at a corner: x face normal wins over y and z.
+    let entry_corner = raycast_aabb3(Ray3.new(math.Vec3.new(-1.0, 1.0, -1.0), math.Vec3.new(1.0, -1.0, 1.0)), box3(0.0, 0.0, 0.0, 1.0, 1.0, 1.0), 5.0)
+    assert entry_corner.is_some()
+    if entry_corner is .Some(h) {
+        assert approx_f(h.distance, std.f32.sqrt(3.0))
+        assert approx3(h.point, math.Vec3.new(0.0, 0.0, 0.0))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+
+    // Starting on a boundary face: outward is distance 0, inward exits the far side.
+    let outward = raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 1.0, 1.0), math.Vec3.new(-1.0, 0.0, 0.0)), target, 5.0)
+    assert outward.is_some()
+    if outward is .Some(h) {
+        assert approx_f(h.distance, 0.0)
+        assert approx3(h.point, math.Vec3.new(0.0, 1.0, 1.0))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+
+    let inward = raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 1.0, 1.0), math.Vec3.new(1.0, 0.0, 0.0)), target, 5.0)
+    assert inward.is_some()
+    if inward is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx3(h.point, math.Vec3.new(2.0, 1.0, 1.0))
+        assert approx3(h.normal, math.Vec3.new(1.0, 0.0, 0.0))
+    }
+
+    // Degenerate point and plane boxes.
+    let point_box = box3(3.0, 2.0, 1.0, 3.0, 2.0, 1.0)
+    let point_hit = raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 2.0, 1.0), math.Vec3.new(1.0, 0.0, 0.0)), point_box, 5.0)
+    assert point_hit.is_some()
+    if point_hit is .Some(h) {
+        assert approx_f(h.distance, 3.0)
+        assert approx3(h.point, math.Vec3.new(3.0, 2.0, 1.0))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+
+    let plane_box = box3(2.0, 1.0, 1.0, 2.0, 3.0, 3.0)
+    let plane_hit = raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 2.0, 2.0), math.Vec3.new(1.0, 0.0, 0.0)), plane_box, 5.0)
+    assert plane_hit.is_some()
+    if plane_hit is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx3(h.point, math.Vec3.new(2.0, 2.0, 2.0))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+}
+
+test "raycast_aabb3 handles max_distance, grazing hits and non-finite inputs" {
+    let target = box3(2.0, 1.0, 1.0, 4.0, 3.0, 3.0)
+    let ray = Ray3.new(math.Vec3.new(0.0, 2.0, 2.0), math.Vec3.new(1.0, 0.0, 0.0))
+    assert raycast_aabb3(ray, target, 2.0).is_some()
+    assert raycast_aabb3(ray, target, 1.999).is_none()
+    assert raycast_aabb3(ray, target, 0.0).is_none()
+    assert raycast_aabb3(ray, target, -1.0).is_none()
+
+    let boundary_out = Ray3.new(math.Vec3.new(2.0, 2.0, 2.0), math.Vec3.new(-1.0, 0.0, 0.0))
+    let zero_hit = raycast_aabb3(boundary_out, target, 0.0)
+    assert zero_hit.is_some()
+    if zero_hit is .Some(h) {
+        assert approx_f(h.distance, 0.0)
+    }
+    assert raycast_aabb3(boundary_out, target, -0.1).is_none()
+
+    let corner_box = box3(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    let grazing_corner = raycast_aabb3(Ray3.new(math.Vec3.new(-1.0, 1.0, 1.0), math.Vec3.new(1.0, -1.0, -1.0)), corner_box, 5.0)
+    assert grazing_corner.is_some()
+    if grazing_corner is .Some(h) {
+        assert approx_f(h.distance, std.f32.sqrt(3.0))
+        assert approx3(h.point, math.Vec3.new(0.0, 0.0, 0.0))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+
+    let grazing_face_plane = raycast_aabb3(Ray3.new(math.Vec3.new(-1.0, 1.0, 0.5), math.Vec3.new(1.0, 0.0, 0.0)), corner_box, 5.0)
+    assert grazing_face_plane.is_some()
+    if grazing_face_plane is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx3(h.point, math.Vec3.new(0.0, 1.0, 0.5))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(std.f32.NAN, 2.0, 2.0), math.Vec3.new(1.0, 0.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb3(Ray3.new(math.Vec3.new(0.0, 2.0, 2.0), math.Vec3.new(0.0, std.f32.NAN, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb3(ray, target, std.f32.NAN).is_none()
+    // Built directly: from_min_max uses IEEE NaN-ignoring min/max, which would sanitize NaN away.
+    let nan_box = Aabb3 {
+        min: math.Vec3.new(std.f32.NAN, 1.0, 1.0),
+        max: math.Vec3.new(4.0, 3.0, 3.0),
+    }
+    assert raycast_aabb3(ray, nan_box, 10.0).is_none()
+    let inf_box = Aabb3 {
+        min: math.Vec3.new(0.0, 1.0, 1.0),
+        max: math.Vec3.new(std.f32.INFINITY, 3.0, 3.0),
+    }
+    assert raycast_aabb3(ray, inf_box, 10.0).is_none()
+}
+
+test "raycast_sphere3 hits, tangent, inside, boundary and 3D non-unit diagonal" {
+    let sphere = Sphere3.new(math.Vec3.new(3.0, 0.0, 0.0), 1.0)
+
+    let front = raycast_sphere3(Ray3.new(math.Vec3.zero(), math.Vec3.new(5.0, 0.0, 0.0)), sphere, 10.0)
+    assert front.is_some()
+    if front is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx3(h.point, math.Vec3.new(2.0, 0.0, 0.0))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+
+    let back = raycast_sphere3(Ray3.new(math.Vec3.new(6.0, 0.0, 0.0), math.Vec3.new(-2.0, 0.0, 0.0)), sphere, 10.0)
+    assert back.is_some()
+    if back is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx3(h.point, math.Vec3.new(4.0, 0.0, 0.0))
+        assert approx3(h.normal, math.Vec3.new(1.0, 0.0, 0.0))
+    }
+
+    // 3-4-12 direction (length 13) against a sphere on the same line: distance is world units.
+    let diagonal_sphere = Sphere3.new(math.Vec3.new(3.0, 4.0, 12.0), 1.0)
+    let diag = raycast_sphere3(Ray3.new(math.Vec3.zero(), math.Vec3.new(3.0, 4.0, 12.0)), diagonal_sphere, 20.0)
+    assert diag.is_some()
+    if diag is .Some(h) {
+        assert approx_f(h.distance, 12.0)
+        assert approx3(h.point, math.Vec3.new(36.0 / 13.0, 48.0 / 13.0, 144.0 / 13.0))
+        assert approx3(h.normal, math.Vec3.new(-3.0 / 13.0, -4.0 / 13.0, -12.0 / 13.0))
+    }
+
+    let tangent_circle = Sphere3.new(math.Vec3.new(1.0, 0.0, 0.0), 1.0)
+    let tangent = raycast_sphere3(Ray3.new(math.Vec3.new(0.0, 1.0, 0.0), math.Vec3.new(1.0, 0.0, 0.0)), tangent_circle, 10.0)
+    assert tangent.is_some()
+    if tangent is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx3(h.point, math.Vec3.new(1.0, 1.0, 0.0))
+        assert approx3(h.normal, math.Vec3.new(0.0, 1.0, 0.0))
+    }
+
+    let z_tangent = raycast_sphere3(Ray3.new(math.Vec3.new(0.0, 0.0, 1.0), math.Vec3.new(1.0, 0.0, 0.0)), tangent_circle, 10.0)
+    assert z_tangent.is_some()
+    if z_tangent is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx3(h.point, math.Vec3.new(1.0, 0.0, 1.0))
+        assert approx3(h.normal, math.Vec3.new(0.0, 0.0, 1.0))
+    }
+
+    let origin_sphere = Sphere3.new(math.Vec3.zero(), 2.0)
+    let inside = raycast_sphere3(Ray3.new(math.Vec3.new(1.0, 0.0, 0.0), math.Vec3.new(1.0, 0.0, 0.0)), origin_sphere, 10.0)
+    assert inside.is_some()
+    if inside is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx3(h.point, math.Vec3.new(2.0, 0.0, 0.0))
+        assert approx3(h.normal, math.Vec3.new(1.0, 0.0, 0.0))
+    }
+
+    let center = raycast_sphere3(Ray3.new(math.Vec3.zero(), math.Vec3.new(0.0, 1.0, 0.0)), origin_sphere, 10.0)
+    assert center.is_some()
+    if center is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx3(h.point, math.Vec3.new(0.0, 2.0, 0.0))
+        assert approx3(h.normal, math.Vec3.new(0.0, 1.0, 0.0))
+    }
+
+    let outward = raycast_sphere3(Ray3.new(math.Vec3.new(2.0, 0.0, 0.0), math.Vec3.new(1.0, 0.0, 0.0)), origin_sphere, 10.0)
+    assert outward.is_some()
+    if outward is .Some(h) {
+        assert approx_f(h.distance, 0.0)
+        assert approx3(h.point, math.Vec3.new(2.0, 0.0, 0.0))
+        assert approx3(h.normal, math.Vec3.new(1.0, 0.0, 0.0))
+    }
+
+    let inward = raycast_sphere3(Ray3.new(math.Vec3.new(2.0, 0.0, 0.0), math.Vec3.new(-1.0, 0.0, 0.0)), origin_sphere, 10.0)
+    assert inward.is_some()
+    if inward is .Some(h) {
+        assert approx_f(h.distance, 4.0)
+        assert approx3(h.point, math.Vec3.new(-2.0, 0.0, 0.0))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+}
+
+test "raycast_sphere3 misses, cutoff, invalid radius and non-finite inputs" {
+    let sphere = Sphere3.new(math.Vec3.new(3.0, 0.0, 0.0), 1.0)
+    assert raycast_sphere3(Ray3.new(math.Vec3.new(0.0, 2.0, 0.0), math.Vec3.new(1.0, 0.0, 0.0)), sphere, 10.0).is_none()
+    assert raycast_sphere3(Ray3.new(math.Vec3.new(0.0, 0.0, 2.0), math.Vec3.new(1.0, 0.0, 0.0)), sphere, 10.0).is_none()
+    assert raycast_sphere3(Ray3.new(math.Vec3.new(0.0, 1.01, 0.0), math.Vec3.new(1.0, 0.0, 0.0)), sphere, 10.0).is_none()
+    assert raycast_sphere3(Ray3.new(math.Vec3.zero(), math.Vec3.new(-1.0, 0.0, 0.0)), sphere, 10.0).is_none()
+    assert raycast_sphere3(Ray3.new(math.Vec3.new(5.0, 0.0, 0.0), math.Vec3.new(1.0, 0.0, 0.0)), sphere, 10.0).is_none()
+    assert raycast_sphere3(Ray3.new(math.Vec3.zero(), math.Vec3.zero()), sphere, 10.0).is_none()
+    assert raycast_sphere3(Ray3.new(math.Vec3.zero(), math.Vec3.zero()), Sphere3.new(math.Vec3.zero(), 2.0), 10.0).is_none()
+
+    let ray = Ray3.new(math.Vec3.zero(), math.Vec3.new(1.0, 0.0, 0.0))
+    assert raycast_sphere3(ray, sphere, 2.0).is_some()
+    assert raycast_sphere3(ray, sphere, 1.999).is_none()
+    assert raycast_sphere3(ray, sphere, 0.0).is_none()
+    assert raycast_sphere3(ray, sphere, -1.0).is_none()
+
+    let boundary_out = Ray3.new(math.Vec3.new(2.0, 0.0, 0.0), math.Vec3.new(-1.0, 0.0, 0.0))
+    assert raycast_sphere3(boundary_out, sphere, 0.0).is_some()
+    assert raycast_sphere3(boundary_out, sphere, -0.1).is_none()
+
+    assert raycast_sphere3(ray, Sphere3.new(math.Vec3.new(3.0, 0.0, 0.0), 0.0), 10.0).is_none()
+    assert raycast_sphere3(ray, Sphere3.new(math.Vec3.new(3.0, 0.0, 0.0), -1.0), 10.0).is_none()
+    assert raycast_sphere3(ray, Sphere3.new(math.Vec3.new(3.0, 0.0, 0.0), std.f32.NAN), 10.0).is_none()
+    assert raycast_sphere3(ray, Sphere3.new(math.Vec3.new(3.0, 0.0, 0.0), std.f32.INFINITY), 10.0).is_none()
+    assert raycast_sphere3(Ray3.new(math.Vec3.new(std.f32.NAN, 0.0, 0.0), math.Vec3.new(1.0, 0.0, 0.0)), sphere, 10.0).is_none()
+    assert raycast_sphere3(Ray3.new(math.Vec3.zero(), math.Vec3.new(std.f32.NAN, 0.0, 0.0)), sphere, 10.0).is_none()
+    assert raycast_sphere3(ray, Sphere3.new(math.Vec3.new(std.f32.NAN, 0.0, 0.0), 1.0), 10.0).is_none()
+    assert raycast_sphere3(ray, sphere, std.f32.NAN).is_none()
+}
+
+test "nearest_hit3 selects nearest non-negative hit with deterministic ties" {
+    assert nearest_hit3(Option.None, Option.None).is_none()
+
+    let only_a = nearest_hit3(hit3(5.0, 5.0), Option.None)
+    assert only_a.is_some()
+    if only_a is .Some(h) {
+        assert approx_f(h.distance, 5.0)
+    }
+
+    let only_b = nearest_hit3(Option.None, hit3(3.0, 3.0))
+    assert only_b.is_some()
+    if only_b is .Some(h) {
+        assert approx_f(h.distance, 3.0)
+    }
+
+    let nearer_b = nearest_hit3(hit3(5.0, 5.0), hit3(3.0, 3.0))
+    assert nearer_b.is_some()
+    if nearer_b is .Some(h) {
+        assert approx_f(h.distance, 3.0)
+        assert approx3(h.point, math.Vec3.new(3.0, 0.0, 0.0))
+    }
+
+    let tie = nearest_hit3(hit3(3.0, 10.0), hit3(3.0, 20.0))
+    assert tie.is_some()
+    if tie is .Some(h) {
+        assert approx3(h.point, math.Vec3.new(10.0, 0.0, 0.0))
+    }
+
+    let negative_ignored = nearest_hit3(hit3(-1.0, -1.0), hit3(2.0, 2.0))
+    assert negative_ignored.is_some()
+    if negative_ignored is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+    }
+    assert nearest_hit3(hit3(-1.0, -1.0), Option.None).is_none()
+    assert nearest_hit3(hit3(std.f32.NAN, 0.0), hit3(4.0, 4.0)).is_some()
+    assert nearest_hit3(hit3(std.f32.NAN, 0.0), hit3(-2.0, 0.0)).is_none()
+
+    let ray = Ray3.new(math.Vec3.zero(), math.Vec3.new(1.0, 0.0, 0.0))
+    let far_box = raycast_aabb3(ray, box3(5.0, -1.0, -1.0, 7.0, 1.0, 1.0), 20.0)
+    let near_sphere = raycast_sphere3(ray, Sphere3.new(math.Vec3.new(3.0, 0.0, 0.0), 1.0), 20.0)
+    let mid_box = raycast_aabb3(ray, box3(4.5, -0.5, -0.5, 5.5, 0.5, 0.5), 20.0)
+    let miss = raycast_sphere3(ray, Sphere3.new(math.Vec3.new(3.0, 5.0, 0.0), 1.0), 20.0)
+    assert miss.is_none()
+
+    let first = nearest_hit3(far_box, miss)
+    let second = nearest_hit3(first, mid_box)
+    let nearest = nearest_hit3(second, near_sphere)
+    assert nearest.is_some()
+    if nearest is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx3(h.point, math.Vec3.new(2.0, 0.0, 0.0))
+        assert approx3(h.normal, math.Vec3.new(-1.0, 0.0, 0.0))
+    }
+}

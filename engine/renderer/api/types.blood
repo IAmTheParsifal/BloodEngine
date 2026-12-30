@@ -1,0 +1,293 @@
+namespace render_api
+
+/// Typed resource tag markers used with `core.Handle<T>` so buffer, texture, sampler,
+/// shader and pipeline handles are distinct types.
+@derive(Copy, Eq, Hash, Show)
+pub struct BufferTag {}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TextureTag {}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SamplerTag {}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ShaderTag {}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PipelineTag {}
+
+/// Swapchain presentation mode. `SurfaceDesc` defaults to `Vsync`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PresentMode {
+    Vsync,
+    Immediate,
+}
+
+@derive(Eq, Show)
+pub struct DeviceDesc {
+    pub debug_name: str = "",
+}
+
+@derive(Eq, Show)
+pub struct DeviceInfo {
+    pub backend: str,
+    pub adapter_name: str,
+    pub swapchain_format: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceDesc {
+    pub present_mode: PresentMode = .Vsync,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BufferUsage {
+    pub vertex: bool = false,
+    pub index: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct BufferDesc {
+    pub size: u64,
+    pub usage: BufferUsage
+    pub debug_name: str = "",
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TextureFormat {
+    Rgba8Unorm,
+    Rgba8UnormSrgb,
+    Bgra8Unorm,
+    Bgra8UnormSrgb,
+    D24UnormS8,
+    D32Float,
+}
+
+@derive(Eq, Show)
+pub struct TextureDesc {
+    pub width: u32,
+    pub height: u32,
+    pub format: TextureFormat
+    pub sampled: bool = true,
+    pub debug_name: str = "",
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Filter {
+    Nearest,
+    Linear,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Wrap {
+    Repeat,
+    ClampToEdge,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SamplerDesc {
+    pub min_filter: Filter = .Linear,
+    pub mag_filter: Filter = .Linear,
+    pub wrap_u: Wrap = .ClampToEdge,
+    pub wrap_v: Wrap = .ClampToEdge,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ShaderStage {
+    Vertex,
+    Fragment,
+}
+
+/// Shader blob descriptor. The null backend validates the descriptor shape only; it does
+/// not compile or interpret `code`.
+pub struct ShaderDesc {
+    pub stage: ShaderStage
+    pub entry_point: str
+    pub code: [u8]
+    pub debug_name: str = "",
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VertexFormat {
+    Float2,
+    Float3,
+    Float4,
+    Ubyte4Norm,
+}
+
+@derive(Copy, Eq, Show)
+pub struct VertexAttribute {
+    pub location: u32,
+    pub format: VertexFormat,
+    pub offset: u32,
+}
+
+@derive(Eq, Show)
+pub struct VertexBufferLayout {
+    pub stride: u32,
+    pub attributes: Vec<VertexAttribute>,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PrimitiveTopology {
+    TriangleList,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CullMode {
+    None,
+    Front,
+    Back,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompareOp {
+    Never,
+    Less,
+    Equal,
+    LessOrEqual,
+    Greater,
+    NotEqual,
+    GreaterOrEqual,
+    Always,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BlendMode {
+    None,
+    Alpha,
+}
+
+@derive(Eq, Show)
+pub struct PipelineDesc {
+    pub vertex_shader: core.Handle<ShaderTag>
+    pub fragment_shader: core.Handle<ShaderTag>
+    pub vertex_layout: VertexBufferLayout
+    pub topology: PrimitiveTopology = .TriangleList,
+    pub cull: CullMode = .None,
+    pub depth_test: bool = false,
+    pub depth_write: bool = false,
+    pub depth_compare: CompareOp = .LessOrEqual,
+    pub blend: BlendMode = .Alpha,
+    pub debug_name: str = "",
+}
+
+/// Render-pass rectangle in pixels, origin top-left (screen convention).
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+@derive(Copy, Show)
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+pub fn Color.rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
+    Color { r, g, b, a }
+}
+
+@derive(Copy)
+pub struct RenderPassDesc {
+    pub clear_color: Option<Color> = Option.None,
+    pub depth_test: bool = false,
+    pub clear_depth: f32 = 1.0,
+    pub viewport: Viewport,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResourceCounts {
+    pub live: u32,
+    pub created: u64,
+    pub destroyed: u64,
+}
+
+@derive(Eq, Show)
+pub struct RenderStats {
+    pub frames_begun: u64,
+    pub frames_submitted: u64,
+    pub frames_presented: u64,
+    pub frames_skipped: u64,
+    pub passes: u64,
+    pub draws: u64,
+    pub vertices: u64,
+    pub indices: u64,
+    pub buffers: ResourceCounts,
+    pub textures: ResourceCounts,
+    pub samplers: ResourceCounts,
+    pub shaders: ResourceCounts,
+    pub pipelines: ResourceCounts,
+    pub validation_errors: u64,
+    pub leaked_resources: u32,
+}
+
+/// Recorded pass summary. `first_draw`/`draw_count` index into the frame's flat draw list.
+@derive(Copy, Show)
+pub struct PassRecord {
+    pub clear_color: Option<Color>,
+    pub depth_test: bool,
+    pub viewport: Viewport,
+    pub first_draw: u32,
+    pub draw_count: u32,
+}
+
+/// Recorded draw command as seen by the null backend.
+@derive(Copy, Eq, Show)
+pub struct DrawRecord {
+    pub pipeline: core.Handle<PipelineTag>,
+    pub vertex_buffer: Option<core.Handle<BufferTag>>,
+    pub vertex_offset: u64,
+    pub index_buffer: Option<core.Handle<BufferTag>>,
+    pub index_offset: u64,
+    pub indexed: bool,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub instance_count: u32,
+}
+
+/// Recorded frame summary kept by the device for headless inspection.
+pub struct FrameRecord {
+    width: u32,
+    height: u32,
+    passes: Vec<PassRecord>,
+    draws: Vec<DrawRecord>,
+}
+
+pub fn FrameRecord.width(r: FrameRecord) -> u32 {
+    r.width
+}
+
+pub fn FrameRecord.height(r: FrameRecord) -> u32 {
+    r.height
+}
+
+pub fn FrameRecord.pass_count(r: FrameRecord) -> u32 {
+    r.passes.len().to_u32()
+}
+
+pub fn FrameRecord.draw_count(r: FrameRecord) -> u32 {
+    r.draws.len().to_u32()
+}
+
+pub fn FrameRecord.pass(r: FrameRecord, index: u32) -> Option<PassRecord> {
+    let i = index.to_u64()
+    if i >= r.passes.len() {
+        return Option.None
+    }
+    Option.Some(r.passes[i])
+}
+
+pub fn FrameRecord.draw(r: FrameRecord, index: u32) -> Option<DrawRecord> {
+    let i = index.to_u64()
+    if i >= r.draws.len() {
+        return Option.None
+    }
+    Option.Some(r.draws[i])
+}

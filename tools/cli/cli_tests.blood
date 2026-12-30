@@ -1,0 +1,216 @@
+namespace bloodengine_cli
+
+test "version text output is deterministic" {
+    let out = run(["version"].to_vec())
+    assert out.exit_code == 0
+    assert out.stdout == "bloodengine 0.1.0\n"
+    assert out.stderr == ""
+    assert run(["--version"].to_vec()) == out
+    assert run(["version"].to_vec()) == out
+}
+
+test "version json output is a valid success envelope" {
+    let out = run(["version", "--format", "json"].to_vec())
+    assert out.exit_code == 0
+    assert out.stderr == ""
+    assert out.stdout == "{\"success\":true,\"command\":\"version\",\"errors\":[],\"warnings\":[],\"data\":{\"version\":\"0.1.0\"}}"
+    let v = std.json.Value.parse(out.stdout)?
+    assert (v.get("success")?.as_bool() ?? false)
+    assert (v.get("command")?.as_str() ?? "") == "version"
+    assert v.get("errors")?.len() == 0
+    assert v.get("warnings")?.len() == 0
+    let data = v.get("data")?
+    assert (data.get("version")?.as_str() ?? "") == "0.1.0"
+    assert data.get_view("commands").is_none()
+    assert run(["--format", "json", "--version"].to_vec()) == out
+    assert run(["version", "--format", "json"].to_vec()) == out
+}
+
+test "help text lists implemented commands and the contract" {
+    let out = run(["help"].to_vec())
+    assert out.exit_code == 0
+    assert out.stderr == ""
+    assert out.stdout.starts_with("bloodengine CLI\n")
+    assert out.stdout.contains("  help")
+    assert out.stdout.contains("  version")
+    assert out.stdout.contains("--format text|json")
+    assert out.stdout.contains("docs/cli_contract.md")
+    assert run(["--help"].to_vec()) == out
+    assert run(["-h"].to_vec()) == out
+    assert run(["help"].to_vec()) == out
+}
+
+test "help json output is a valid success envelope with command data" {
+    let out = run(["help", "--format", "json"].to_vec())
+    assert out.exit_code == 0
+    assert out.stderr == ""
+    let v = std.json.Value.parse(out.stdout)?
+    assert (v.get("success")?.as_bool() ?? false)
+    assert (v.get("command")?.as_str() ?? "") == "help"
+    assert v.get("errors")?.len() == 0
+    assert v.get("warnings")?.len() == 0
+    let data = v.get("data")?
+    let commands = data.get("commands")?
+    assert commands.len() == 2
+    assert (commands.at(0)?.get("name")?.as_str() ?? "") == "help"
+    assert (commands.at(0)?.get("summary")?.as_str() ?? "") == "Show this help."
+    assert (commands.at(1)?.get("name")?.as_str() ?? "") == "version"
+    assert (commands.at(1)?.get("summary")?.as_str() ?? "") == "Print the CLI version."
+    let planned = data.get("planned_commands")?
+    assert planned.len() == 9
+    assert (planned.at(0)?.as_str() ?? "") == "new"
+    assert (planned.at(8)?.as_str() ?? "") == "profile"
+    assert data.get_view("version").is_none()
+    assert out.stdout == "{\"success\":true,\"command\":\"help\",\"errors\":[],\"warnings\":[],\"data\":{\"commands\":[{\"name\":\"help\",\"summary\":\"Show this help.\"},{\"name\":\"version\",\"summary\":\"Print the CLI version.\"}],\"planned_commands\":[\"new\",\"build\",\"run\",\"test\",\"check\",\"validate\",\"inspect\",\"capture\",\"profile\"]}}"
+    assert run(["help", "--format", "json"].to_vec()) == out
+}
+
+test "unknown command fails closed in text and json" {
+    let text = run(["bogus"].to_vec())
+    assert text.exit_code == 2
+    assert text.stdout == ""
+    assert text.stderr.contains("error [NOT_FOUND]: unknown command 'bogus'")
+    assert text.stderr.contains("suggestion: ")
+
+    let json = run(["--format", "json", "bogus"].to_vec())
+    assert json.exit_code == 2
+    assert json.stderr == ""
+    assert json.stdout == "{\"success\":false,\"command\":\"bogus\",\"errors\":[{\"code\":\"NOT_FOUND\",\"severity\":\"error\",\"message\":\"unknown command 'bogus'\",\"suggestion\":\"Run 'bloodengine help' to list implemented commands.\"}],\"warnings\":[],\"data\":{}}"
+    let v = std.json.Value.parse(json.stdout)?
+    assert !(v.get("success")?.as_bool() ?? true)
+    assert (v.get("command")?.as_str() ?? "") == "bogus"
+    let errors = v.get("errors")?
+    assert errors.len() == 1
+    let e = errors.at(0)?
+    assert (e.get("code")?.as_str() ?? "") == "NOT_FOUND"
+    assert (e.get("severity")?.as_str() ?? "") == "error"
+    assert (e.get("message")?.as_str() ?? "").contains("unknown command 'bogus'")
+    assert (e.get("suggestion")?.as_str() ?? "").contains("bloodengine help")
+    assert e.get_view("context").is_none()
+    assert v.get("warnings")?.len() == 0
+    assert v.get("data")?.len() == 0
+    assert !json.stdout.contains("\"data\":null")
+}
+
+test "planned but unimplemented commands fail honestly" {
+    let planned = ["new", "build", "run", "test", "check", "validate", "inspect", "capture", "profile"].to_vec()
+    for name in planned {
+        let args: Vec<str> = Vec.new()
+        args.push(name.clone())
+        let out = run(args)
+        assert out.exit_code == 2
+        assert out.stdout == ""
+        assert out.stderr.contains("error [NOT_FOUND]: command '${name}' is planned but not implemented in this build")
+        assert out.stderr.contains("docs/cli_contract.md")
+    }
+    let json = run(["validate", "--format", "json"].to_vec())
+    assert json.exit_code == 2
+    assert json.stderr == ""
+    assert json.stdout == "{\"success\":false,\"command\":\"validate\",\"errors\":[{\"code\":\"NOT_FOUND\",\"severity\":\"error\",\"message\":\"command 'validate' is planned but not implemented in this build\",\"suggestion\":\"See docs/cli_contract.md for the command status matrix and target task IDs.\"}],\"warnings\":[],\"data\":{}}"
+    let v = std.json.Value.parse(json.stdout)?
+    assert !(v.get("success")?.as_bool() ?? true)
+    assert (v.get("command")?.as_str() ?? "") == "validate"
+    let e = v.get("errors")?.at(0)?
+    assert (e.get("code")?.as_str() ?? "") == "NOT_FOUND"
+    assert (e.get("message")?.as_str() ?? "").contains("planned but not implemented")
+}
+
+test "unknown flags and bad format are usage errors" {
+    let flag = run(["version", "--bogus"].to_vec())
+    assert flag.exit_code == 2
+    assert flag.stdout == ""
+    assert flag.stderr.contains("error [INVALID_ARGUMENT]: unknown flag '--bogus'")
+    assert flag.stderr.contains("suggestion: ")
+
+    let eq_form = run(["version", "--format=json"].to_vec())
+    assert eq_form.exit_code == 2
+    assert eq_form.stdout == ""
+    assert eq_form.stderr.contains("unknown flag '--format=json'")
+
+    let bad = run(["version", "--format", "xml"].to_vec())
+    assert bad.exit_code == 2
+    assert bad.stdout == ""
+    assert bad.stderr.contains("error [INVALID_ARGUMENT]: unknown format 'xml'")
+    assert bad.stderr.contains("--format text or --format json")
+
+    let missing = run(["--format"].to_vec())
+    assert missing.exit_code == 2
+    assert missing.stderr.contains("error [INVALID_ARGUMENT]: missing value for --format")
+
+    let dup = run(["--format", "json", "--format", "text", "version"].to_vec())
+    assert dup.exit_code == 2
+    assert dup.stderr == ""
+    let v = std.json.Value.parse(dup.stdout)?
+    assert !(v.get("success")?.as_bool() ?? true)
+    assert (v.get("errors")?.at(0)?.get("code")?.as_str() ?? "") == "INVALID_ARGUMENT"
+    assert (v.get("errors")?.at(0)?.get("message")?.as_str() ?? "").contains("duplicate --format")
+
+    // A bad --format value after a valid json flag reports in the active json format.
+    let bad_after_json = run(["--format", "json", "version", "--format", "xml"].to_vec())
+    assert bad_after_json.exit_code == 2
+    assert bad_after_json.stderr == ""
+    let v2 = std.json.Value.parse(bad_after_json.stdout)?
+    assert (v2.get("command")?.as_str() ?? "") == "version"
+    assert (v2.get("errors")?.at(0)?.get("message")?.as_str() ?? "").contains("unknown format 'xml'")
+}
+
+test "missing command and extra arguments are usage errors" {
+    let no_args: Vec<str> = Vec.new()
+    let empty = run(no_args)
+    assert empty.exit_code == 2
+    assert empty.stdout == ""
+    assert empty.stderr.contains("error [INVALID_ARGUMENT]: missing command")
+
+    let extra = run(["version", "extra"].to_vec())
+    assert extra.exit_code == 2
+    assert extra.stderr.contains("unexpected argument 'extra'")
+
+    let two_aliases = run(["--help", "--version"].to_vec())
+    assert two_aliases.exit_code == 2
+    assert two_aliases.stderr.contains("unexpected argument '--version'")
+
+    let json_missing = run(["--format", "json"].to_vec())
+    assert json_missing.exit_code == 2
+    assert json_missing.stderr == ""
+    let v = std.json.Value.parse(json_missing.stdout)?
+    assert !(v.get("success")?.as_bool() ?? true)
+    assert (v.get("command")?.as_str() ?? "nonempty") == ""
+    assert (v.get("errors")?.at(0)?.get("code")?.as_str() ?? "") == "INVALID_ARGUMENT"
+}
+
+test "json failure envelope escapes hostile strings and stays parseable" {
+    let evil = "bad\"cmd\\path\nline"
+    let args: Vec<str> = Vec.new()
+    args.push("--format")
+    args.push("json")
+    args.push(evil.clone())
+    let out = run(args)
+    assert out.exit_code == 2
+    assert out.stderr == ""
+    let v = std.json.Value.parse(out.stdout)?
+    assert !(v.get("success")?.as_bool() ?? true)
+    let msg = v.get("errors")?.at(0)?.get("message")?.as_str() ?? ""
+    assert msg.contains(evil)
+}
+
+test "diagnostic context and suggestion serialize with absent fields omitted" {
+    let err = core.Error.new(core.ErrorCode.NotFound, "asset missing")
+        .with_file("assets/manifest.json")
+        .with_field("assets")
+        .with_suggestion("Add the asset entry.")
+    let out = fail_output("validate", OutputFormat.Json, err)
+    assert out.exit_code == 2
+    assert out.stderr == ""
+    let v = std.json.Value.parse(out.stdout)?
+    let e = v.get("errors")?.at(0)?
+    assert (e.get("code")?.as_str() ?? "") == "NOT_FOUND"
+    assert (e.get("severity")?.as_str() ?? "") == "error"
+    assert (e.get("message")?.as_str() ?? "") == "asset missing"
+    assert (e.get("suggestion")?.as_str() ?? "") == "Add the asset entry."
+    let ctx = e.get("context")?
+    assert (ctx.get("file")?.as_str() ?? "") == "assets/manifest.json"
+    assert (ctx.get("field")?.as_str() ?? "") == "assets"
+    assert ctx.get_view("entity").is_none()
+    assert ctx.get_view("component").is_none()
+    assert ctx.get_view("asset").is_none()
+}

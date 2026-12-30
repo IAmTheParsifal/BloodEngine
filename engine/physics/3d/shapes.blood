@@ -1,0 +1,75 @@
+namespace physics3d
+
+/// Axis-aligned 3D bounding box in the right-handed world (+Y up, camera looks along -Z).
+/// Constructors keep `min <= max` on each axis. Zero-extent (point/line/plane) boxes are valid.
+@derive(Copy, Show)
+pub struct Aabb3 {
+    pub min: math.Vec3,
+    pub max: math.Vec3,
+}
+
+/// Builds a box from two corners, normalizing inverted corners componentwise.
+pub fn Aabb3.from_min_max(min: math.Vec3, max: math.Vec3) -> Aabb3 {
+    Aabb3 {
+        min: math.Vec3.new(
+            std.f32.min(min.x, max.x),
+            std.f32.min(min.y, max.y),
+            std.f32.min(min.z, max.z),
+        ),
+        max: math.Vec3.new(
+            std.f32.max(min.x, max.x),
+            std.f32.max(min.y, max.y),
+            std.f32.max(min.z, max.z),
+        ),
+    }
+}
+
+/// Builds a box around `center`. Negative half-extents are normalized to their magnitude.
+pub fn Aabb3.from_center_half_extents(center: math.Vec3, half_extents: math.Vec3) -> Aabb3 {
+    Aabb3.from_min_max(
+        math.Vec3.sub(center, half_extents),
+        math.Vec3.add(center, half_extents),
+    )
+}
+
+/// Closed 3D sphere. A zero radius is a point for overlap queries; negative radii are invalid.
+@derive(Copy, Show)
+pub struct Sphere3 {
+    pub center: math.Vec3,
+    pub radius: f32,
+}
+
+pub fn Sphere3.new(center: math.Vec3, radius: f32) -> Sphere3 {
+    Sphere3 { center, radius }
+}
+
+/// Closed-set overlap: touching faces, edges and corners count as overlap.
+/// Zero-extent boxes are supported; callers must keep `min <= max` (constructors enforce it).
+pub fn overlap_aabb3(a: Aabb3, b: Aabb3) -> bool {
+    a.min.x <= b.max.x && a.max.x >= b.min.x
+        && a.min.y <= b.max.y && a.max.y >= b.min.y
+        && a.min.z <= b.max.z && a.max.z >= b.min.z
+}
+
+/// Closed-set overlap: touching spheres count as overlap.
+/// Negative radii are invalid and never overlap; radius 0 is a point.
+pub fn overlap_sphere3(a: Sphere3, b: Sphere3) -> bool {
+    if a.radius < 0.0 || b.radius < 0.0 {
+        return false
+    }
+    let r = a.radius + b.radius
+    math.Vec3.length_squared(math.Vec3.sub(a.center, b.center)) <= r * r
+}
+
+/// Closed-set AABB/sphere overlap using the closest point on the box to the sphere center.
+/// Negative sphere radius is invalid and never overlaps; radius 0 is a point.
+pub fn overlap_aabb_sphere3(box: Aabb3, sphere: Sphere3) -> bool {
+    if sphere.radius < 0.0 {
+        return false
+    }
+    let clamped_x = std.f32.clamp(sphere.center.x, box.min.x, box.max.x)
+    let clamped_y = std.f32.clamp(sphere.center.y, box.min.y, box.max.y)
+    let clamped_z = std.f32.clamp(sphere.center.z, box.min.z, box.max.z)
+    let closest = math.Vec3.new(clamped_x, clamped_y, clamped_z)
+    math.Vec3.length_squared(math.Vec3.sub(sphere.center, closest)) <= sphere.radius * sphere.radius
+}

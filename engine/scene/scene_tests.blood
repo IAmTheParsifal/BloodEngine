@@ -1,0 +1,485 @@
+namespace scene
+
+fn expected_failure() -> core.Error {
+    core.Error.new(core.ErrorCode.NotFound, "expected failure did not happen")
+}
+
+fn parse_error(text: str, file: str) -> core.Error {
+    try {
+        parse_scene(text, file)?
+        expected_failure()
+    } catch { e => e }
+}
+
+fn parse_error_with(text: str, file: str, options: ParseOptions) -> core.Error {
+    try {
+        parse_scene_with(text, file, options)?
+        expected_failure()
+    } catch { e => e }
+}
+
+fn instantiate_error(scene: Scene) -> core.Error {
+    try {
+        instantiate(scene)?
+        expected_failure()
+    } catch { e => e }
+}
+
+fn has_file(e: core.Error, want: str) -> bool {
+    if e.context.file is .Some(f) {
+        return f == want
+    }
+    false
+}
+
+fn has_field(e: core.Error, want: str) -> bool {
+    if e.context.field is .Some(f) {
+        return f == want
+    }
+    false
+}
+
+fn has_entity(e: core.Error, want: str) -> bool {
+    if e.context.entity is .Some(v) {
+        return v == want
+    }
+    false
+}
+
+fn has_component(e: core.Error, want: str) -> bool {
+    if e.context.component is .Some(v) {
+        return v == want
+    }
+    false
+}
+
+const SAMPLE_SCENE: str = "{\"entities\":[{\"name\":\"Player\",\"id\":\"player\",\"components\":{\"Sprite\":{\"asset\":\"player_texture\"},\"Transform\":{\"translation\":[1.5,2,-3],\"rotation\":[0,0,0,2],\"scale\":[2,2,2]}}},{\"id\":\"world\",\"components\":{\"Transform\":{\"translation\":[10,0,0],\"rotation\":[0,0,3,4],\"scale\":[1,1,1]}}},{\"id\":\"child\",\"parent\":\"player\",\"components\":{}}],\"version\":1,\"name\":\"MainScene\"}"
+
+const CANONICAL_SCENE: str = "{\"version\":1,\"name\":\"MainScene\",\"entities\":[{\"id\":\"child\",\"parent\":\"player\",\"components\":{}},{\"id\":\"player\",\"name\":\"Player\",\"components\":{\"Transform\":{\"translation\":[1.5,2.0,-3.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[2.0,2.0,2.0]},\"Sprite\":{\"asset\":\"player_texture\"}}},{\"id\":\"world\",\"components\":{\"Transform\":{\"translation\":[10.0,0.0,0.0],\"rotation\":[0.0,0.0,0.6,0.8],\"scale\":[1.0,1.0,1.0]}}}]}"
+
+test "parse validates sample scene and round-trips deterministically" {
+    let scene = parse_scene(SAMPLE_SCENE, "scenes/main.json")?
+    assert scene.name == "MainScene"
+    assert scene.entities.len() == 3
+    assert scene.entities[0].id == "player"
+    assert scene.entities[0].name is .Some("Player")
+    assert scene.entities[0].parent.is_none()
+    if scene.entities[0].transform is .Some(t) {
+        assert math.Vec3.approx_eq(t.translation, math.Vec3.new(1.5, 2.0, -3.0), math.TOLERANCE)
+        assert math.Quat.approx_eq(t.rotation, math.Quat.identity(), math.TOLERANCE)
+        assert math.Vec3.approx_eq(t.scale, math.Vec3.new(2.0, 2.0, 2.0), math.TOLERANCE)
+    } else {
+        assert false
+    }
+    if scene.entities[0].sprite is .Some(s) {
+        assert s.asset == "player_texture"
+    } else {
+        assert false
+    }
+    assert scene.entities[2].id == "child"
+    assert scene.entities[2].parent is .Some("player")
+    assert scene.entities[2].transform.is_none()
+    assert scene.entities[2].sprite.is_none()
+
+    let canonical = serialize_scene(scene)
+    assert canonical == CANONICAL_SCENE
+    let reparsed = parse_scene(canonical, "scenes/main.json")?
+    assert serialize_scene(reparsed) == canonical
+}
+
+test "serialization is independent of entity input order" {
+    let reversed = "{\"version\":1,\"name\":\"MainScene\",\"entities\":[{\"id\":\"child\",\"parent\":\"player\",\"components\":{}},{\"id\":\"world\",\"components\":{\"Transform\":{\"translation\":[10,0,0],\"rotation\":[0,0,3,4],\"scale\":[1,1,1]}}},{\"id\":\"player\",\"name\":\"Player\",\"components\":{\"Transform\":{\"translation\":[1.5,2,-3],\"rotation\":[0,0,0,2],\"scale\":[2,2,2]},\"Sprite\":{\"asset\":\"player_texture\"}}}]}"
+    let scene = parse_scene(reversed, "scenes/reversed.json")?
+    assert serialize_scene(scene) == CANONICAL_SCENE
+}
+
+test "instantiate builds ECS entities, transforms and hierarchy" {
+    let scene = parse_scene(SAMPLE_SCENE, "scenes/main.json")?
+    let inst = instantiate(scene)?
+    assert ecs.Entities.len(inst.entities) == 3
+    assert inst.entity_for("missing").is_none()
+    let child = inst.entity_for("child") ?? ecs.Entity.from_parts(99, 99)
+    let player = inst.entity_for("player") ?? ecs.Entity.from_parts(98, 98)
+    let world = inst.entity_for("world") ?? ecs.Entity.from_parts(97, 97)
+    assert ecs.Entities.is_alive(inst.entities, child)
+    assert ecs.Entities.is_alive(inst.entities, player)
+    assert ecs.Entities.is_alive(inst.entities, world)
+    assert inst.hierarchy.parent_of(child) == Option.Some(player)
+    assert inst.hierarchy.parent_of(player).is_none()
+    assert inst.hierarchy.parent_of(world).is_none()
+
+    let child_world = inst.world_transform("child")?
+    assert math.Vec3.approx_eq(child_world.translation, math.Vec3.new(1.5, 2.0, -3.0), math.TOLERANCE)
+    assert math.Vec3.approx_eq(child_world.scale, math.Vec3.new(2.0, 2.0, 2.0), math.TOLERANCE)
+    let world_world = inst.world_transform("world")?
+    assert math.Vec3.approx_eq(world_world.translation, math.Vec3.new(10.0, 0.0, 0.0), math.TOLERANCE)
+    assert math.Quat.approx_eq(world_world.rotation, math.Quat.new(0.0, 0.0, 0.6, 0.8), math.TOLERANCE)
+
+    let missing = try {
+        inst.world_transform("nope")?
+        expected_failure()
+    } catch { e => e }
+    assert missing.code == core.ErrorCode.NotFound
+    assert has_entity(missing, "nope")
+}
+
+test "load_scene_into replaces target and failed loads leave it unchanged" {
+    let target = SceneInstance.new()
+    load_scene_into(SAMPLE_SCENE, "scenes/main.json", mut target)?
+    assert ecs.Entities.len(target.entities) == 3
+    assert target.entity_for("player").is_some()
+    let baseline = target.world_transform("child")?
+
+    let duplicate = "{\"version\":1,\"name\":\"Bad\",\"entities\":[{\"id\":\"player\",\"components\":{}},{\"id\":\"player\",\"components\":{}}]}"
+    let dup_err = try {
+        load_scene_into(duplicate, "scenes/bad.json", mut target)?
+        expected_failure()
+    } catch { e => e }
+    assert dup_err.code == core.ErrorCode.DuplicateId
+    assert has_file(dup_err, "scenes/bad.json")
+    assert ecs.Entities.len(target.entities) == 3
+    assert target.entity_for("player").is_some()
+    assert target.entity_for("ghost").is_none()
+    let after_bad = target.world_transform("child")?
+    assert math.Transform.approx_eq(baseline, after_bad, math.TOLERANCE)
+
+    let cycle = "{\"version\":1,\"name\":\"Bad\",\"entities\":[{\"id\":\"a\",\"parent\":\"b\",\"components\":{}},{\"id\":\"b\",\"parent\":\"a\",\"components\":{}}]}"
+    let cycle_err = try {
+        load_scene_into(cycle, "scenes/cycle.json", mut target)?
+        expected_failure()
+    } catch { e => e }
+    assert cycle_err.code == core.ErrorCode.CycleDetected
+    assert ecs.Entities.len(target.entities) == 3
+    assert target.entity_for("a").is_none()
+
+    let malformed_err = try {
+        load_scene_into("{\"version\":", "scenes/broken.json", mut target)?
+        expected_failure()
+    } catch { e => e }
+    assert malformed_err.code == core.ErrorCode.MalformedJson
+    assert has_file(malformed_err, "scenes/broken.json")
+    assert ecs.Entities.len(target.entities) == 3
+    assert target.entity_for("player").is_some()
+
+    let solo = "{\"version\":1,\"name\":\"Solo\",\"entities\":[{\"id\":\"solo\",\"components\":{}}]}"
+    load_scene_into(solo, "scenes/solo.json", mut target)?
+    assert ecs.Entities.len(target.entities) == 1
+    assert target.entity_for("solo").is_some()
+    assert target.entity_for("player").is_none()
+    let solo_world = target.world_transform("solo")?
+    assert math.Transform.approx_eq(solo_world, math.Transform.identity(), math.TOLERANCE)
+}
+
+test "load_scene_into_with returns warnings and replaces target" {
+    let text = "{\"version\":1,\"name\":\"Warn\",\"extra\":1,\"entities\":[{\"id\":\"a\",\"components\":{}}]}"
+    let target = SceneInstance.new()
+    let warnings = load_scene_into_with(text, "scenes/warn.json", ParseOptions {}, mut target)?
+    assert warnings.len() == 1
+    assert warnings[0].code == core.ErrorCode.UnknownField
+    assert has_file(warnings[0], "scenes/warn.json")
+    assert has_field(warnings[0], "extra")
+    assert target.entity_for("a").is_some()
+}
+
+test "missing fields, wrong types and unsupported versions report structured errors" {
+    let bad_json = parse_error("{\"version\":", "scenes/broken.json")
+    assert bad_json.code == core.ErrorCode.MalformedJson
+    assert has_file(bad_json, "scenes/broken.json")
+
+    let not_object = parse_error("[]", "scenes/root.json")
+    assert not_object.code == core.ErrorCode.MalformedField
+    assert has_file(not_object, "scenes/root.json")
+
+    let no_version = parse_error("{}", "scenes/v.json")
+    assert no_version.code == core.ErrorCode.MissingField
+    assert has_field(no_version, "version")
+    assert has_file(no_version, "scenes/v.json")
+
+    let version_type = parse_error("{\"version\":\"1\",\"name\":\"S\",\"entities\":[]}", "scenes/v.json")
+    assert version_type.code == core.ErrorCode.MalformedField
+    assert has_field(version_type, "version")
+
+    let version_fraction = parse_error("{\"version\":1.5,\"name\":\"S\",\"entities\":[]}", "scenes/v.json")
+    assert version_fraction.code == core.ErrorCode.MalformedField
+    assert has_field(version_fraction, "version")
+
+    let version_unsupported = parse_error("{\"version\":2,\"name\":\"S\",\"entities\":[]}", "scenes/v.json")
+    assert version_unsupported.code == core.ErrorCode.UnsupportedVersion
+    assert has_field(version_unsupported, "version")
+    assert has_file(version_unsupported, "scenes/v.json")
+
+    let no_name = parse_error("{\"version\":1,\"entities\":[]}", "scenes/n.json")
+    assert no_name.code == core.ErrorCode.MissingField
+    assert has_field(no_name, "name")
+
+    let name_type = parse_error("{\"version\":1,\"name\":5,\"entities\":[]}", "scenes/n.json")
+    assert name_type.code == core.ErrorCode.MalformedField
+    assert has_field(name_type, "name")
+
+    let no_entities = parse_error("{\"version\":1,\"name\":\"S\"}", "scenes/e.json")
+    assert no_entities.code == core.ErrorCode.MissingField
+    assert has_field(no_entities, "entities")
+
+    let entities_type = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":{}}", "scenes/e.json")
+    assert entities_type.code == core.ErrorCode.MalformedField
+    assert has_field(entities_type, "entities")
+
+    let entity_not_object = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[42]}", "scenes/e.json")
+    assert entity_not_object.code == core.ErrorCode.MalformedField
+    assert has_field(entity_not_object, "entities[0]")
+
+    let no_id = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"components\":{}}]}", "scenes/e.json")
+    assert no_id.code == core.ErrorCode.MissingField
+    assert has_field(no_id, "entities[0].id")
+
+    let id_type = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":7,\"components\":{}}]}", "scenes/e.json")
+    assert id_type.code == core.ErrorCode.MalformedField
+    assert has_field(id_type, "entities[0].id")
+
+    let empty_id = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"\",\"components\":{}}]}", "scenes/e.json")
+    assert empty_id.code == core.ErrorCode.MalformedField
+    assert has_field(empty_id, "entities[0].id")
+
+    let duplicate = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{}},{\"id\":\"a\",\"components\":{}}]}", "scenes/e.json")
+    assert duplicate.code == core.ErrorCode.DuplicateId
+    assert has_field(duplicate, "entities[1].id")
+    assert has_entity(duplicate, "a")
+
+    let name_type_entity = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"name\":3,\"components\":{}}]}", "scenes/e.json")
+    assert name_type_entity.code == core.ErrorCode.MalformedField
+    assert has_field(name_type_entity, "entities[0].name")
+    assert has_entity(name_type_entity, "a")
+
+    let parent_type = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"parent\":4,\"components\":{}}]}", "scenes/e.json")
+    assert parent_type.code == core.ErrorCode.MalformedField
+    assert has_field(parent_type, "entities[0].parent")
+    assert has_entity(parent_type, "a")
+
+    let parent_empty = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"parent\":\"\",\"components\":{}}]}", "scenes/e.json")
+    assert parent_empty.code == core.ErrorCode.MalformedField
+    assert has_field(parent_empty, "entities[0].parent")
+    assert has_entity(parent_empty, "a")
+
+    let no_components = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\"}]}", "scenes/e.json")
+    assert no_components.code == core.ErrorCode.MissingField
+    assert has_field(no_components, "entities[0].components")
+    assert has_entity(no_components, "a")
+
+    let components_type = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":[]}]}", "scenes/e.json")
+    assert components_type.code == core.ErrorCode.MalformedField
+    assert has_field(components_type, "entities[0].components")
+    assert has_entity(components_type, "a")
+}
+
+test "parent reference errors and forward references" {
+    let unknown = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"child\",\"parent\":\"ghost\",\"components\":{}}]}", "scenes/p.json")
+    assert unknown.code == core.ErrorCode.InvalidParent
+    assert has_field(unknown, "entities[0].parent")
+    assert has_entity(unknown, "child")
+    assert has_file(unknown, "scenes/p.json")
+
+    let self_parent = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"parent\":\"a\",\"components\":{}}]}", "scenes/p.json")
+    assert self_parent.code == core.ErrorCode.CycleDetected
+    assert has_field(self_parent, "entities[0].parent")
+    assert has_entity(self_parent, "a")
+
+    let two_cycle = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"parent\":\"b\",\"components\":{}},{\"id\":\"b\",\"parent\":\"a\",\"components\":{}}]}", "scenes/p.json")
+    assert two_cycle.code == core.ErrorCode.CycleDetected
+    assert has_field(two_cycle, "entities[0].parent")
+    assert has_entity(two_cycle, "a")
+
+    let forward = parse_scene("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"parent\":\"b\",\"components\":{}},{\"id\":\"b\",\"components\":{}}]}", "scenes/p.json")?
+    let inst = instantiate(forward)?
+    let a = inst.entity_for("a") ?? ecs.Entity.from_parts(99, 99)
+    let b = inst.entity_for("b") ?? ecs.Entity.from_parts(98, 98)
+    assert inst.hierarchy.parent_of(a) == Option.Some(b)
+}
+
+test "transform and sprite validation with component context" {
+    let transform_not_object = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Transform\":[]}}]}", "scenes/t.json")
+    assert transform_not_object.code == core.ErrorCode.MalformedField
+    assert has_field(transform_not_object, "entities[0].components.Transform")
+    assert has_component(transform_not_object, "Transform")
+    assert has_entity(transform_not_object, "a")
+
+    let translation_short = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Transform\":{\"translation\":[1,2]}}}]}", "scenes/t.json")
+    assert translation_short.code == core.ErrorCode.MalformedField
+    assert has_field(translation_short, "entities[0].components.Transform.translation")
+    assert has_component(translation_short, "Transform")
+    assert has_entity(translation_short, "a")
+
+    let translation_type = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Transform\":{\"translation\":[1,\"x\",3]}}}]}", "scenes/t.json")
+    assert translation_type.code == core.ErrorCode.MalformedField
+    assert has_field(translation_type, "entities[0].components.Transform.translation")
+    assert has_component(translation_type, "Transform")
+
+    let rotation_short = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Transform\":{\"rotation\":[0,0,0]}}}]}", "scenes/t.json")
+    assert rotation_short.code == core.ErrorCode.MalformedField
+    assert has_field(rotation_short, "entities[0].components.Transform.rotation")
+
+    let rotation_zero = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Transform\":{\"rotation\":[0,0,0,0]}}}]}", "scenes/t.json")
+    assert rotation_zero.code == core.ErrorCode.MalformedField
+    assert has_field(rotation_zero, "entities[0].components.Transform.rotation")
+
+    let scale_type = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Transform\":{\"scale\":\"big\"}}}]}", "scenes/t.json")
+    assert scale_type.code == core.ErrorCode.MalformedField
+    assert has_field(scale_type, "entities[0].components.Transform.scale")
+    assert has_component(scale_type, "Transform")
+
+    let duplicate_transform = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Transform\":{},\"Transform\":{}}}]}", "scenes/t.json")
+    assert duplicate_transform.code == core.ErrorCode.MalformedField
+    assert has_field(duplicate_transform, "entities[0].components.Transform")
+    assert has_component(duplicate_transform, "Transform")
+
+    let sprite_missing_asset = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Sprite\":{}}}]}", "scenes/t.json")
+    assert sprite_missing_asset.code == core.ErrorCode.MissingField
+    assert has_field(sprite_missing_asset, "entities[0].components.Sprite.asset")
+    assert has_component(sprite_missing_asset, "Sprite")
+    assert has_entity(sprite_missing_asset, "a")
+
+    let sprite_asset_empty = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Sprite\":{\"asset\":\"\"}}}]}", "scenes/t.json")
+    assert sprite_asset_empty.code == core.ErrorCode.MalformedField
+    assert has_field(sprite_asset_empty, "entities[0].components.Sprite.asset")
+    assert has_component(sprite_asset_empty, "Sprite")
+
+    let sprite_asset_type = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Sprite\":{\"asset\":9}}}]}", "scenes/t.json")
+    assert sprite_asset_type.code == core.ErrorCode.MalformedField
+    assert has_field(sprite_asset_type, "entities[0].components.Sprite.asset")
+    assert has_component(sprite_asset_type, "Sprite")
+
+    let sprite_not_object = parse_error("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Sprite\":[]}}]}", "scenes/t.json")
+    assert sprite_not_object.code == core.ErrorCode.MalformedField
+    assert has_field(sprite_not_object, "entities[0].components.Sprite")
+    assert has_component(sprite_not_object, "Sprite")
+    assert has_entity(sprite_not_object, "a")
+
+    let partial = parse_scene("{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"a\",\"components\":{\"Transform\":{\"translation\":[1,2,3]}}}]}", "scenes/t.json")?
+    if partial.entities[0].transform is .Some(t) {
+        assert math.Vec3.approx_eq(t.translation, math.Vec3.new(1.0, 2.0, 3.0), math.TOLERANCE)
+        assert math.Quat.approx_eq(t.rotation, math.Quat.identity(), math.TOLERANCE)
+        assert math.Vec3.approx_eq(t.scale, math.Vec3.one(), math.TOLERANCE)
+    } else {
+        assert false
+    }
+}
+
+test "unknown fields and components warn by default and fail in strict mode" {
+    let text = "{\"version\":1,\"name\":\"S\",\"extra\":true,\"entities\":[{\"id\":\"hero\",\"tag\":\"x\",\"components\":{\"Light\":{\"intensity\":1},\"Transform\":{\"translation\":[1,2,3],\"shear\":0.5},\"Sprite\":{\"asset\":\"tex\",\"tint\":0.25}}}]}"
+    let outcome = parse_scene_with(text, "scenes/warn.json", ParseOptions {})?
+    assert outcome.warnings.len() == 5
+    assert outcome.warnings[0].code == core.ErrorCode.UnknownField
+    assert has_field(outcome.warnings[0], "extra")
+    assert outcome.warnings[0].context.entity.is_none()
+    assert has_file(outcome.warnings[0], "scenes/warn.json")
+
+    assert outcome.warnings[1].code == core.ErrorCode.UnknownField
+    assert has_field(outcome.warnings[1], "entities[0].tag")
+    assert has_entity(outcome.warnings[1], "hero")
+
+    assert outcome.warnings[2].code == core.ErrorCode.UnknownComponent
+    assert has_field(outcome.warnings[2], "entities[0].components.Light")
+    assert has_entity(outcome.warnings[2], "hero")
+    assert has_component(outcome.warnings[2], "Light")
+
+    assert outcome.warnings[3].code == core.ErrorCode.UnknownField
+    assert has_field(outcome.warnings[3], "entities[0].components.Transform.shear")
+    assert has_entity(outcome.warnings[3], "hero")
+    assert has_component(outcome.warnings[3], "Transform")
+
+    assert outcome.warnings[4].code == core.ErrorCode.UnknownField
+    assert has_field(outcome.warnings[4], "entities[0].components.Sprite.tint")
+    assert has_entity(outcome.warnings[4], "hero")
+    assert has_component(outcome.warnings[4], "Sprite")
+
+    // Lenient parse still yields the known data.
+    if outcome.scene.entities[0].transform is .Some(t) {
+        assert math.Vec3.approx_eq(t.translation, math.Vec3.new(1.0, 2.0, 3.0), math.TOLERANCE)
+    } else {
+        assert false
+    }
+    if outcome.scene.entities[0].sprite is .Some(sp) {
+        assert sp.asset == "tex"
+    } else {
+        assert false
+    }
+    let plain = parse_scene(text, "scenes/warn.json")?
+    assert plain.entities.len() == 1
+
+    let strict_root = parse_error_with(text, "scenes/warn.json", ParseOptions { strict: true })
+    assert strict_root.code == core.ErrorCode.UnknownField
+    assert has_field(strict_root, "extra")
+    assert has_file(strict_root, "scenes/warn.json")
+
+    let entity_unknown = "{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"hero\",\"tag\":\"x\",\"components\":{}}]}"
+    let strict_entity = parse_error_with(entity_unknown, "scenes/warn.json", ParseOptions { strict: true })
+    assert strict_entity.code == core.ErrorCode.UnknownField
+    assert has_field(strict_entity, "entities[0].tag")
+    assert has_entity(strict_entity, "hero")
+
+    let component_unknown = "{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"hero\",\"components\":{\"Light\":{}}}]}"
+    let strict_component = parse_error_with(component_unknown, "scenes/warn.json", ParseOptions { strict: true })
+    assert strict_component.code == core.ErrorCode.UnknownComponent
+    assert has_field(strict_component, "entities[0].components.Light")
+    assert has_entity(strict_component, "hero")
+    assert has_component(strict_component, "Light")
+
+    let transform_unknown = "{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"hero\",\"components\":{\"Transform\":{\"shear\":0.5}}}]}"
+    let strict_transform = parse_error_with(transform_unknown, "scenes/warn.json", ParseOptions { strict: true })
+    assert strict_transform.code == core.ErrorCode.UnknownField
+    assert has_field(strict_transform, "entities[0].components.Transform.shear")
+    assert has_entity(strict_transform, "hero")
+    assert has_component(strict_transform, "Transform")
+
+    let sprite_unknown = "{\"version\":1,\"name\":\"S\",\"entities\":[{\"id\":\"hero\",\"components\":{\"Sprite\":{\"asset\":\"tex\",\"tint\":0.25}}}]}"
+    let strict_sprite = parse_error_with(sprite_unknown, "scenes/warn.json", ParseOptions { strict: true })
+    assert strict_sprite.code == core.ErrorCode.UnknownField
+    assert has_field(strict_sprite, "entities[0].components.Sprite.tint")
+    assert has_entity(strict_sprite, "hero")
+    assert has_component(strict_sprite, "Sprite")
+
+    let strict_via_helper = try {
+        parse_scene_strict(entity_unknown, "scenes/warn.json")?
+        expected_failure()
+    } catch { e => e }
+    assert strict_via_helper.code == core.ErrorCode.UnknownField
+    assert has_field(strict_via_helper, "entities[0].tag")
+    assert has_entity(strict_via_helper, "hero")
+}
+
+test "hand-built scenes serialize and model validation rejects bad structure" {
+    let empty = Scene.new("Empty")
+    let empty_json = serialize_scene(empty)
+    assert empty_json == "{\"version\":1,\"name\":\"Empty\",\"entities\":[]}"
+    let empty_again = parse_scene(empty_json, "scenes/empty.json")?
+    assert empty_again.name == "Empty"
+    assert empty_again.entities.len() == 0
+
+    let dup = Scene.new("Dup")
+    dup.entities.push(move SceneEntity.new("a"))
+    dup.entities.push(move SceneEntity.new("a"))
+    let dup_err = instantiate_error(dup)
+    assert dup_err.code == core.ErrorCode.DuplicateId
+    assert has_field(dup_err, "entities[1].id")
+    assert has_entity(dup_err, "a")
+
+    let missing_parent = Scene.new("Parent")
+    let orphan = SceneEntity.new("a")
+    orphan.parent = Option.Some("ghost")
+    missing_parent.entities.push(move orphan)
+    let parent_err = instantiate_error(missing_parent)
+    assert parent_err.code == core.ErrorCode.InvalidParent
+    assert has_field(parent_err, "entities[0].parent")
+    assert has_entity(parent_err, "a")
+
+    let cyclic = Scene.new("Cycle")
+    let node_a = SceneEntity.new("a")
+    node_a.parent = Option.Some("b")
+    cyclic.entities.push(move node_a)
+    let node_b = SceneEntity.new("b")
+    node_b.parent = Option.Some("a")
+    cyclic.entities.push(move node_b)
+    let cycle_err = instantiate_error(cyclic)
+    assert cycle_err.code == core.ErrorCode.CycleDetected
+    assert has_field(cycle_err, "entities[0].parent")
+    assert has_entity(cycle_err, "a")
+}

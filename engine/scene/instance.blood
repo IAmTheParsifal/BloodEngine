@@ -1,0 +1,104 @@
+namespace scene
+
+/// Live ECS state created from a [[Scene]]: entity registry, local Transform components,
+/// and parent links. Sprite data stays in the [[Scene]] model until runtime sprite storage
+/// exists.
+pub struct SceneInstance {
+    pub entities: ecs.Entities,
+    pub transforms: ecs.SparseSet<math.Transform>,
+    pub hierarchy: ecs.TransformHierarchy,
+    entity_of: Map<str, ecs.Entity>,
+}
+
+/// Creates an empty scene instance with no entities.
+pub fn SceneInstance.new() -> SceneInstance {
+    let entities = ecs.Entities.new()
+    let transforms: ecs.SparseSet<math.Transform> = ecs.SparseSet.new()
+    let hierarchy = ecs.TransformHierarchy.new()
+    let entity_of: Map<str, ecs.Entity> = Map.new()
+    SceneInstance { entities, transforms, hierarchy, entity_of }
+}
+
+/// Looks up the ECS entity created for a scene entity `id`.
+pub fn SceneInstance.entity_for(inst: SceneInstance, id: str) -> Option<ecs.Entity> {
+    inst.entity_of.lookup(id)
+}
+
+/// World transform of scene entity `id`, composed through its parent chain.
+/// Fails with `NOT_FOUND` when the id is absent, or propagates hierarchy errors.
+pub fn SceneInstance.world_transform(inst: SceneInstance, id: str) -> math.Transform fails { core.Error } {
+    if inst.entity_of.lookup(id) is .Some(entity) {
+        return inst.hierarchy.world_transform(inst.entities, inst.transforms, entity)?
+    }
+    let message = quote3("entity '", id, "' is not in this scene instance")
+    fail scene_error(core.ErrorCode.NotFound, message, "", site_at("", id, ""))
+}
+
+/// Builds a fresh ECS instance from a scene model. Entities with no Transform component get
+/// the identity transform; parent links are created from `parent` references. The model is
+/// validated first (non-empty unique ids, existing parents, no cycles).
+pub fn instantiate(scene: Scene) -> SceneInstance fails { core.Error } {
+    let n = scene.entities.len()
+    let id_to_index: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let id = scene.entities[i].id
+        let id_path = entity_path(i, "id")
+        if id.len() == 0 {
+            let message = quote3("field '", id_path, "' must be a non-empty string")
+            fail scene_error(core.ErrorCode.MalformedField, message, id_path, site_at("", "", ""))
+        }
+        if id_to_index.contains(id) {
+            let message = quote3("duplicate entity id '", id, "'")
+            fail scene_error(core.ErrorCode.DuplicateId, message, id_path, site_at("", id, ""))
+        }
+        id_to_index.insert(move id.clone(), move i)
+    }
+    validate_references(scene.entities, id_to_index, "")?
+
+    let inst = SceneInstance.new()
+    for i in 0..n {
+        let id = scene.entities[i].id
+        let entity = inst.entities.create()
+        inst.entity_of.insert(move id.clone(), move entity)
+        let local = if scene.entities[i].transform is .Some(t) {
+            t
+        } else {
+            math.Transform.identity()
+        }
+        inst.transforms.add(entity.index(), move local)?
+    }
+    for i in 0..n {
+        let id = scene.entities[i].id
+        if scene.entities[i].parent is .Some(pid) {
+            if inst.entity_of.lookup(id) is .Some(child) {
+                if inst.entity_of.lookup(pid) is .Some(parent) {
+                    inst.hierarchy.set_parent(inst.entities, child, parent)?
+                }
+            }
+        }
+    }
+    inst
+}
+
+/// Validates and builds a fresh instance from scene JSON, then atomically replaces `target`.
+/// On any parse/validation error `target` is left untouched. Returns parse warnings.
+pub fn load_scene_into_with(
+    text: str,
+    file: str,
+    options: ParseOptions,
+    mut target: SceneInstance,
+) -> Vec<core.Error> fails { core.Error } {
+    let outcome = parse_scene_with(text, file, options)?
+    let fresh = instantiate(outcome.scene)?
+    let _old = std.mem.replace(mut target, move fresh)
+    outcome.warnings
+}
+
+/// Lenient variant of [[load_scene_into_with]] that discards warnings.
+/// On any parse/validation error `target` is left untouched.
+pub fn load_scene_into(text: str, file: str, mut target: SceneInstance) -> () fails { core.Error } {
+    let outcome = parse_scene_with(text, file, ParseOptions {})?
+    let fresh = instantiate(outcome.scene)?
+    let _old = std.mem.replace(mut target, move fresh)
+    ()
+}

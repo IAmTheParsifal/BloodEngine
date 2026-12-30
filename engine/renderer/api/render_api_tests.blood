@@ -1,0 +1,879 @@
+﻿namespace render_api
+
+fn make_vertex_buffer(mut d: Device) -> core.Handle<BufferTag> fails { core.Error } {
+    d.create_buffer(BufferDesc { size: 64, usage: BufferUsage { vertex: true } })?
+}
+
+fn make_index_buffer(mut d: Device) -> core.Handle<BufferTag> fails { core.Error } {
+    d.create_buffer(BufferDesc { size: 64, usage: BufferUsage { index: true } })?
+}
+
+fn make_vertex_shader(mut d: Device) -> core.Handle<ShaderTag> fails { core.Error } {
+    d.create_shader(ShaderDesc { stage: ShaderStage.Vertex, entry_point: "main", code: [1, 2, 3, 4] })?
+}
+
+fn make_fragment_shader(mut d: Device) -> core.Handle<ShaderTag> fails { core.Error } {
+    d.create_shader(ShaderDesc { stage: ShaderStage.Fragment, entry_point: "main", code: [5, 6, 7, 8] })?
+}
+
+fn make_layout(stride: u32) -> VertexBufferLayout {
+    let attributes: Vec<VertexAttribute> = Vec.new()
+    VertexBufferLayout { stride, attributes }
+}
+
+fn make_pipeline(
+    mut d: Device,
+    vertex_shader: core.Handle<ShaderTag>,
+    fragment_shader: core.Handle<ShaderTag>,
+) -> core.Handle<PipelineTag> fails { core.Error } {
+    d.create_pipeline(PipelineDesc {
+        vertex_shader,
+        fragment_shader,
+        vertex_layout: make_layout(16),
+    })?
+}
+
+fn full_viewport(f: Frame) -> Viewport {
+    Viewport { x: 0, y: 0, width: f.width(), height: f.height() }
+}
+
+fn begin_or_fail(s: Surface, mut d: Device) -> Frame fails { core.Error } {
+    match s.begin_frame(mut d)? {
+        Option.Some(f) => f,
+        Option.None => fail core.Error.new(core.ErrorCode.InvalidState, "expected a frame from begin_frame"),
+    }
+}
+
+test "render.null device and surface lifecycle" {
+    let d = NullRenderer.create_device(DeviceDesc { debug_name: "headless" })
+    assert d.info().backend == "null"
+    assert d.info().adapter_name == "null"
+    assert d.info().swapchain_format == ""
+    assert !d.is_device_lost()
+    d.wait_idle()
+
+    let s = NullRenderer.create_surface(mut d, 640, 480, SurfaceDesc {})?
+    assert s.width() == 640
+    assert s.height() == 480
+    assert s.present_mode() == PresentMode.Vsync
+    assert !s.is_minimized()
+    assert d.info().swapchain_format == "rgba8unorm"
+
+    // A second surface on the same device is rejected (single surface per device).
+    let e = try {
+        let _s2 = NullRenderer.create_surface(mut d, 10, 10, SurfaceDesc { present_mode: PresentMode.Immediate })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e.code == core.ErrorCode.InvalidState
+    assert d.stats().validation_errors == 1
+
+    s.detach(mut d)?
+    let e2 = try {
+        let _f = s.begin_frame(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e2.code == core.ErrorCode.InvalidState
+    let e3 = try {
+        s.detach(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e3.code == core.ErrorCode.InvalidState
+
+    // Once detached, a new surface can attach; the mode is kept.
+    let s2 = NullRenderer.create_surface(mut d, 32, 16, SurfaceDesc { present_mode: PresentMode.Immediate })?
+    assert s2.present_mode() == PresentMode.Immediate
+    assert s2.width() == 32
+    s2.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+    assert final.validation_errors == 3
+}
+
+test "render.null frame records passes and draws" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let s = NullRenderer.create_surface(mut d, 320, 240, SurfaceDesc {})?
+    let vb = make_vertex_buffer(mut d)?
+    let ib = make_index_buffer(mut d)?
+    let vs = make_vertex_shader(mut d)?
+    let fs = make_fragment_shader(mut d)?
+    let pipe = make_pipeline(mut d, vs, fs)?
+
+    let frame_opt = s.begin_frame(mut d)?
+    match frame_opt {
+        Option.Some(f) => {
+            assert f.width() == 320
+            assert f.height() == 240
+            assert !f.is_pass_open()
+            let clear = Color.rgba(0.25, 0.5, 0.75, 1.0)
+            f.begin_pass(mut d, RenderPassDesc { clear_color: Option.Some(clear), viewport: full_viewport(f) })?
+            assert f.is_pass_open()
+            f.bind_pipeline(mut d, pipe)?
+            f.bind_vertex_buffer(mut d, 0, vb, 8)?
+            f.draw(mut d, 3, 1)?
+            f.bind_index_buffer(mut d, ib, 4)?
+            f.draw_indexed(mut d, 6, 2)?
+            f.end_pass(mut d)?
+            assert !f.is_pass_open()
+            f.submit(mut d)?
+        }
+        Option.None => {
+            assert false
+        }
+    }
+    s.present(mut d)?
+
+    let st = d.stats()
+    assert st.frames_begun == 1
+    assert st.frames_submitted == 1
+    assert st.frames_presented == 1
+    assert st.frames_skipped == 0
+    assert st.passes == 1
+    assert st.draws == 2
+    assert st.vertices == 3
+    assert st.indices == 12
+    assert st.validation_errors == 0
+    assert st.buffers.created == 2
+    assert st.buffers.live == 2
+    assert st.shaders.live == 2
+    assert st.pipelines.live == 1
+
+    assert d.frame_count() == 1
+    assert d.frame_width(0) is .Some(320)
+    assert d.frame_height(0) is .Some(240)
+    assert d.frame_width(99).is_none()
+    assert d.frame_height(99).is_none()
+    assert d.frame_pass_count(0) == 1
+    assert d.frame_draw_count(0) == 2
+    assert d.frame_pass_count(99) == 0
+    assert d.frame_draw_count(99) == 0
+    assert d.frame_pass(0, 99).is_none()
+    assert d.frame_draw(0, 99).is_none()
+
+    let p = d.frame_pass(0, 0)
+    if p is .Some(pr) {
+        if pr.clear_color is .Some(c) {
+            assert c.r == 0.25
+            assert c.g == 0.5
+            assert c.b == 0.75
+            assert c.a == 1.0
+        } else {
+            assert false
+        }
+        assert !pr.depth_test
+        assert pr.viewport == Viewport { x: 0, y: 0, width: 320, height: 240 }
+        assert pr.first_draw == 0
+        assert pr.draw_count == 2
+    } else {
+        assert false
+    }
+
+    let dr0 = d.frame_draw(0, 0)
+    if dr0 is .Some(r0) {
+        assert r0.pipeline == pipe
+        if r0.vertex_buffer is .Some(b) {
+            assert b == vb
+        } else {
+            assert false
+        }
+        assert r0.vertex_offset == 8
+        assert r0.index_buffer.is_none()
+        assert r0.index_offset == 0
+        assert !r0.indexed
+        assert r0.vertex_count == 3
+        assert r0.index_count == 0
+        assert r0.instance_count == 1
+    } else {
+        assert false
+    }
+
+    let dr1 = d.frame_draw(0, 1)
+    if dr1 is .Some(r1) {
+        assert r1.pipeline == pipe
+        assert r1.indexed
+        if r1.index_buffer is .Some(b) {
+            assert b == ib
+        } else {
+            assert false
+        }
+        assert r1.index_offset == 4
+        assert r1.vertex_count == 0
+        assert r1.index_count == 6
+        assert r1.instance_count == 2
+    } else {
+        assert false
+    }
+
+    d.destroy_buffer(vb)?
+    d.destroy_buffer(ib)?
+    d.destroy_pipeline(pipe)?
+    d.destroy_shader(vs)?
+    d.destroy_shader(fs)?
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+    assert final.buffers.live == 0
+    assert final.buffers.destroyed == 2
+    assert final.shaders.destroyed == 2
+    assert final.pipelines.destroyed == 1
+    assert final.frames_presented == 1
+}
+
+test "render.null minimized surface skips frames" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let s = NullRenderer.create_surface(mut d, 64, 64, SurfaceDesc {})?
+    s.notify_resized(mut d, 0, 0)?
+    assert s.is_minimized()
+    assert s.width() == 0
+    assert s.height() == 0
+
+    let skipped = s.begin_frame(mut d)?
+    assert skipped.is_none()
+    let st = d.stats()
+    assert st.frames_skipped == 1
+    assert st.frames_begun == 0
+    assert st.frames_submitted == 0
+    assert d.frame_count() == 0
+
+    // Present without a submitted frame is still an error after a skipped frame.
+    let e = try {
+        s.present(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e.code == core.ErrorCode.InvalidState
+
+    // Restoring a non-zero size resumes frames at the new pixel size.
+    s.notify_resized(mut d, 128, 96)?
+    assert !s.is_minimized()
+    let next = s.begin_frame(mut d)?
+    match next {
+        Option.Some(f) => {
+            assert f.width() == 128
+            assert f.height() == 96
+            f.submit(mut d)?
+        }
+        Option.None => {
+            assert false
+        }
+    }
+    s.present(mut d)?
+
+    let st2 = d.stats()
+    assert st2.frames_skipped == 1
+    assert st2.frames_begun == 1
+    assert st2.frames_submitted == 1
+    assert st2.frames_presented == 1
+    assert st2.validation_errors == 1
+    assert d.frame_count() == 1
+    assert d.frame_width(0) is .Some(128)
+
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+}
+
+test "render.null frame state machine rejects invalid command order" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let s = NullRenderer.create_surface(mut d, 100, 100, SurfaceDesc {})?
+    let vb = make_vertex_buffer(mut d)?
+    let vb_stale = make_vertex_buffer(mut d)?
+    d.destroy_buffer(vb_stale)?
+    let ib = make_index_buffer(mut d)?
+    let vs = make_vertex_shader(mut d)?
+    let fs = make_fragment_shader(mut d)?
+    let pipe = make_pipeline(mut d, vs, fs)?
+    let bogus_pipe: core.Handle<PipelineTag> = core.Handle.new(7, 1)
+
+    // present before any submitted frame: error #1
+    let e_present = try {
+        s.present(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_present.code == core.ErrorCode.InvalidState
+
+    let f = begin_or_fail(s, mut d)?
+    let e_dup = try {
+        let _f2 = s.begin_frame(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_dup.code == core.ErrorCode.InvalidState
+
+    f.begin_pass(mut d, RenderPassDesc { viewport: full_viewport(f) })?
+    // begin_pass while a pass is open: error #2
+    let e_pass = try {
+        f.begin_pass(mut d, RenderPassDesc { viewport: full_viewport(f) })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_pass.code == core.ErrorCode.InvalidState
+
+    // draw without a pipeline: error #3
+    let e_nopipe = try {
+        f.draw(mut d, 3, 1)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_nopipe.code == core.ErrorCode.InvalidState
+
+    f.bind_pipeline(mut d, pipe)?
+    // draw without a vertex buffer: error #4
+    let e_novb = try {
+        f.draw(mut d, 3, 1)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_novb.code == core.ErrorCode.InvalidState
+
+    // vertex slot 1 is unsupported: error #5
+    let e_slot = try {
+        f.bind_vertex_buffer(mut d, 1, vb, 0)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_slot.code == core.ErrorCode.InvalidArgument
+    assert e_slot.context.field is .Some("slot")
+
+    // stale (destroyed) buffer handle: error #6
+    let e_stale = try {
+        f.bind_vertex_buffer(mut d, 0, vb_stale, 0)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_stale.code == core.ErrorCode.InvalidHandle
+    assert e_stale.context.field is .Some("handle")
+
+    f.bind_vertex_buffer(mut d, 0, vb, 0)?
+    // indexed draw without an index buffer: error #7
+    let e_noib = try {
+        f.draw_indexed(mut d, 6, 1)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_noib.code == core.ErrorCode.InvalidState
+
+    // stale index buffer handle: error #8
+    let e_stale_ib = try {
+        f.bind_index_buffer(mut d, vb_stale, 0)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_stale_ib.code == core.ErrorCode.InvalidHandle
+
+    // out-of-range pipeline handle: error #9
+    let e_pipe = try {
+        f.bind_pipeline(mut d, bogus_pipe)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_pipe.code == core.ErrorCode.InvalidHandle
+
+    f.bind_index_buffer(mut d, ib, 0)?
+    // zero counts: errors #10..#13
+    let e_vc = try {
+        f.draw(mut d, 0, 1)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_vc.code == core.ErrorCode.InvalidArgument
+    assert e_vc.context.field is .Some("vertex_count")
+
+    let e_ic = try {
+        f.draw(mut d, 3, 0)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_ic.code == core.ErrorCode.InvalidArgument
+    assert e_ic.context.field is .Some("instance_count")
+
+    let e_idx = try {
+        f.draw_indexed(mut d, 0, 1)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_idx.code == core.ErrorCode.InvalidArgument
+    assert e_idx.context.field is .Some("index_count")
+
+    let e_inst = try {
+        f.draw_indexed(mut d, 6, 0)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_inst.code == core.ErrorCode.InvalidArgument
+
+    f.end_pass(mut d)?
+    // end_pass without an open pass: error #14
+    let e_end = try {
+        f.end_pass(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_end.code == core.ErrorCode.InvalidState
+
+    // submit with an open pass is rejected and aborts the frame: error #15
+    f.begin_pass(mut d, RenderPassDesc { viewport: full_viewport(f) })?
+    let e_submit = try {
+        f.submit(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_submit.code == core.ErrorCode.InvalidState
+
+    // The device is usable again after the aborted frame.
+    let f2 = begin_or_fail(s, mut d)?
+    f2.submit(mut d)?
+    s.present(mut d)?
+
+    let st = d.stats()
+    assert st.validation_errors == 16
+    assert st.passes == 2
+    assert st.frames_begun == 2
+    assert st.frames_submitted == 1
+    assert st.frames_presented == 1
+    assert st.draws == 0
+    assert st.vertices == 0
+    assert st.indices == 0
+    assert d.frame_count() == 1
+    assert d.frame_draw_count(0) == 0
+
+    d.destroy_buffer(vb)?
+    d.destroy_buffer(ib)?
+    d.destroy_pipeline(pipe)?
+    d.destroy_shader(vs)?
+    d.destroy_shader(fs)?
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+}
+
+test "render.null invalid viewport is rejected and pass stays closed" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let s = NullRenderer.create_surface(mut d, 64, 64, SurfaceDesc {})?
+    let f = begin_or_fail(s, mut d)?
+
+    let e_zero = try {
+        f.begin_pass(mut d, RenderPassDesc { viewport: Viewport { x: 0, y: 0, width: 0, height: 10 } })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_zero.code == core.ErrorCode.InvalidArgument
+    assert e_zero.context.field is .Some("viewport")
+
+    let e_big = try {
+        f.begin_pass(mut d, RenderPassDesc { viewport: Viewport { x: 60, y: 0, width: 8, height: 8 } })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_big.code == core.ErrorCode.InvalidArgument
+    assert e_big.context.field is .Some("viewport")
+    assert !f.is_pass_open()
+
+    // A valid pass still opens after the rejected attempts.
+    f.begin_pass(mut d, RenderPassDesc { viewport: full_viewport(f) })?
+    assert f.is_pass_open()
+    f.end_pass(mut d)?
+    f.submit(mut d)?
+    s.present(mut d)?
+    let st = d.stats()
+    assert st.validation_errors == 2
+    assert st.passes == 1
+    assert st.frames_presented == 1
+
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+}
+
+test "render.null buffer handle lifecycle rejects double destroy and stale handles" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let b0 = make_vertex_buffer(mut d)?
+    assert b0.index() == 0
+    assert b0.generation() == 1
+    let st1 = d.stats()
+    assert st1.buffers.live == 1
+    assert st1.buffers.created == 1
+    assert st1.buffers.destroyed == 0
+
+    d.destroy_buffer(b0)?
+    let st2 = d.stats()
+    assert st2.buffers.live == 0
+    assert st2.buffers.created == 1
+    assert st2.buffers.destroyed == 1
+
+    // Double destroy: INVALID_HANDLE, state untouched (error #1).
+    let e_double = try {
+        d.destroy_buffer(b0)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_double.code == core.ErrorCode.InvalidHandle
+    assert e_double.context.field is .Some("handle")
+    let st3 = d.stats()
+    assert st3.buffers.destroyed == 1
+    assert st3.validation_errors == 1
+
+    // Freed slot is reused with a bumped generation.
+    let b1 = make_vertex_buffer(mut d)?
+    assert b1.index() == 0
+    assert b1.generation() == 2
+
+    // Stale handle after slot reuse: INVALID_HANDLE and the new resource survives (error #2).
+    let e_stale = try {
+        d.destroy_buffer(b0)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_stale.code == core.ErrorCode.InvalidHandle
+    let st4 = d.stats()
+    assert st4.buffers.live == 1
+    assert st4.buffers.created == 2
+    assert st4.buffers.destroyed == 1
+    assert st4.validation_errors == 2
+
+    // Out-of-range slot: INVALID_HANDLE (error #3).
+    let bogus: core.Handle<BufferTag> = core.Handle.new(99, 1)
+    let e_range = try {
+        d.destroy_buffer(bogus)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_range.code == core.ErrorCode.InvalidHandle
+
+    // Generation 0 is never issued: INVALID_HANDLE (error #4).
+    let zero: core.Handle<BufferTag> = core.Handle.new(0, 0)
+    let e_zero = try {
+        d.destroy_buffer(zero)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_zero.code == core.ErrorCode.InvalidHandle
+
+    // The live handle still destroys cleanly.
+    d.destroy_buffer(b1)?
+    let st5 = d.stats()
+    assert st5.buffers.live == 0
+    assert st5.buffers.created == 2
+    assert st5.buffers.destroyed == 2
+    assert st5.validation_errors == 4
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+    assert final.validation_errors == 4
+}
+
+test "render.null texture sampler shader and pipeline handles" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let t = d.create_texture(TextureDesc { width: 8, height: 8, format: TextureFormat.Rgba8Unorm })?
+    let smp = d.create_sampler(SamplerDesc {})?
+    let vs = make_vertex_shader(mut d)?
+    let fs = make_fragment_shader(mut d)?
+    let pipe = make_pipeline(mut d, vs, fs)?
+
+    let st = d.stats()
+    assert st.textures.live == 1
+    assert st.textures.created == 1
+    assert st.samplers.live == 1
+    assert st.samplers.created == 1
+    assert st.shaders.live == 2
+    assert st.shaders.created == 2
+    assert st.pipelines.live == 1
+    assert st.pipelines.created == 1
+    assert st.validation_errors == 0
+
+    d.destroy_texture(t)?
+    d.destroy_sampler(smp)?
+    d.destroy_shader(vs)?
+    d.destroy_shader(fs)?
+    d.destroy_pipeline(pipe)?
+    let st2 = d.stats()
+    assert st2.textures.live == 0
+    assert st2.textures.destroyed == 1
+    assert st2.samplers.live == 0
+    assert st2.samplers.destroyed == 1
+    assert st2.shaders.live == 0
+    assert st2.shaders.destroyed == 2
+    assert st2.pipelines.live == 0
+    assert st2.pipelines.destroyed == 1
+
+    // Pipeline creation rejects destroyed shader handles: error #1.
+    let e_shader = try {
+        let _p = make_pipeline(mut d, vs, fs)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_shader.code == core.ErrorCode.InvalidHandle
+    assert e_shader.context.field is .Some("handle")
+
+    // Double destroy for each resource kind: errors #2..#5.
+    let e_t = try {
+        d.destroy_texture(t)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_t.code == core.ErrorCode.InvalidHandle
+    let e_s = try {
+        d.destroy_sampler(smp)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_s.code == core.ErrorCode.InvalidHandle
+    let e_sh = try {
+        d.destroy_shader(vs)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_sh.code == core.ErrorCode.InvalidHandle
+    let e_p = try {
+        d.destroy_pipeline(pipe)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_p.code == core.ErrorCode.InvalidHandle
+
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+    assert final.validation_errors == 5
+}
+
+test "render.invalid descriptors return actionable errors without leaking slots" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+
+    let e_size = try {
+        let _h = d.create_buffer(BufferDesc { size: 0, usage: BufferUsage { vertex: true } })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_size.code == core.ErrorCode.InvalidArgument
+    assert e_size.context.field is .Some("size")
+
+    let e_usage = try {
+        let _h = d.create_buffer(BufferDesc { size: 16, usage: BufferUsage {} })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_usage.code == core.ErrorCode.InvalidArgument
+    assert e_usage.context.field is .Some("usage")
+
+    let e_w = try {
+        let _h = d.create_texture(TextureDesc { width: 0, height: 4, format: TextureFormat.Rgba8Unorm })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_w.code == core.ErrorCode.InvalidArgument
+    assert e_w.context.field is .Some("width")
+
+    let e_h = try {
+        let _h = d.create_texture(TextureDesc { width: 4, height: 0, format: TextureFormat.Rgba8Unorm })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_h.code == core.ErrorCode.InvalidArgument
+    assert e_h.context.field is .Some("height")
+
+    let e_depth = try {
+        let _h = d.create_texture(TextureDesc { width: 4, height: 4, format: TextureFormat.D24UnormS8 })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_depth.code == core.ErrorCode.InvalidArgument
+    assert e_depth.context.field is .Some("format")
+
+    let e_entry = try {
+        let _h = d.create_shader(ShaderDesc { stage: ShaderStage.Vertex, entry_point: "", code: [1] })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_entry.code == core.ErrorCode.InvalidArgument
+    assert e_entry.context.field is .Some("entry_point")
+
+    let e_code = try {
+        let _h = d.create_shader(ShaderDesc { stage: ShaderStage.Vertex, entry_point: "main", code: [] })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_code.code == core.ErrorCode.InvalidArgument
+    assert e_code.context.field is .Some("code")
+
+    let vs = make_vertex_shader(mut d)?
+    let fs = make_fragment_shader(mut d)?
+
+    let e_stride = try {
+        let _p = d.create_pipeline(PipelineDesc { vertex_shader: vs, fragment_shader: fs, vertex_layout: make_layout(0) })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_stride.code == core.ErrorCode.InvalidArgument
+    assert e_stride.context.field is .Some("vertex_layout.stride")
+
+    let e_attr = try {
+        let attributes: Vec<VertexAttribute> = Vec.new()
+        attributes.push(VertexAttribute { location: 0, format: VertexFormat.Float4, offset: 8 })
+        let _p = d.create_pipeline(PipelineDesc { vertex_shader: vs, fragment_shader: fs, vertex_layout: VertexBufferLayout { stride: 16, attributes } })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_attr.code == core.ErrorCode.InvalidArgument
+    assert e_attr.context.field is .Some("vertex_layout.attributes")
+
+    let bogus_shader: core.Handle<ShaderTag> = core.Handle.new(5, 1)
+    let e_bad_shader = try {
+        let _p = d.create_pipeline(PipelineDesc { vertex_shader: bogus_shader, fragment_shader: fs, vertex_layout: make_layout(16) })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_bad_shader.code == core.ErrorCode.InvalidHandle
+
+    // Failed creations never allocate slots.
+    let st = d.stats()
+    assert st.buffers.live == 0
+    assert st.buffers.created == 0
+    assert st.textures.live == 0
+    assert st.textures.created == 0
+    assert st.shaders.live == 2
+    assert st.shaders.created == 2
+    assert st.pipelines.live == 0
+    assert st.pipelines.created == 0
+    assert st.validation_errors == 10
+
+    // Surface descriptor validation: zero width/height fail INVALID_ARGUMENT.
+    let d2 = NullRenderer.create_device(DeviceDesc {})
+    let e_sw = try {
+        let _s = NullRenderer.create_surface(mut d2, 0, 10, SurfaceDesc {})?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_sw.code == core.ErrorCode.InvalidArgument
+    assert e_sw.context.field is .Some("width")
+    let e_sh = try {
+        let _s = NullRenderer.create_surface(mut d2, 10, 0, SurfaceDesc {})?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_sh.code == core.ErrorCode.InvalidArgument
+    assert e_sh.context.field is .Some("height")
+    // No surface was attached by the failed attempts.
+    let s_ok = NullRenderer.create_surface(mut d2, 10, 10, SurfaceDesc {})?
+    assert s_ok.width() == 10
+    s_ok.detach(mut d2)?
+    let final2 = d2.destroy()
+    assert final2.leaked_resources == 0
+    assert final2.validation_errors == 2
+
+    d.destroy_shader(vs)?
+    d.destroy_shader(fs)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+}
+
+test "render.null resource mutation is rejected during an active frame" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let s = NullRenderer.create_surface(mut d, 64, 64, SurfaceDesc {})?
+    let vb = make_vertex_buffer(mut d)?
+    let vb2 = make_vertex_buffer(mut d)?
+    let t = d.create_texture(TextureDesc { width: 4, height: 4, format: TextureFormat.Bgra8UnormSrgb })?
+    let smp = d.create_sampler(SamplerDesc {})?
+    let vs = make_vertex_shader(mut d)?
+    let fs = make_fragment_shader(mut d)?
+    let pipe = make_pipeline(mut d, vs, fs)?
+
+    let f = begin_or_fail(s, mut d)?
+
+    // create_buffer: error #1
+    let e1 = try {
+        let _h = make_vertex_buffer(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e1.code == core.ErrorCode.InvalidState
+    // destroy_buffer: #2
+    let e2 = try {
+        d.destroy_buffer(vb)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e2.code == core.ErrorCode.InvalidState
+    // create_texture: #3
+    let e3 = try {
+        let _h = d.create_texture(TextureDesc { width: 4, height: 4, format: TextureFormat.Rgba8Unorm })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e3.code == core.ErrorCode.InvalidState
+    // destroy_texture: #4
+    let e4 = try {
+        d.destroy_texture(t)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e4.code == core.ErrorCode.InvalidState
+    // create_sampler: #5
+    let e5 = try {
+        let _h = d.create_sampler(SamplerDesc {})?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e5.code == core.ErrorCode.InvalidState
+    // destroy_sampler: #6
+    let e6 = try {
+        d.destroy_sampler(smp)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e6.code == core.ErrorCode.InvalidState
+    // create_shader: #7
+    let e7 = try {
+        let _h = d.create_shader(ShaderDesc { stage: ShaderStage.Vertex, entry_point: "main", code: [1] })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e7.code == core.ErrorCode.InvalidState
+    // destroy_shader: #8
+    let e8 = try {
+        d.destroy_shader(vs)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e8.code == core.ErrorCode.InvalidState
+    // create_pipeline: #9
+    let e9 = try {
+        let _p = d.create_pipeline(PipelineDesc { vertex_shader: vs, fragment_shader: fs, vertex_layout: make_layout(16) })?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e9.code == core.ErrorCode.InvalidState
+    // destroy_pipeline: #10
+    let e10 = try {
+        d.destroy_pipeline(pipe)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e10.code == core.ErrorCode.InvalidState
+    // notify_resized: #11
+    let e11 = try {
+        s.notify_resized(mut d, 32, 32)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e11.code == core.ErrorCode.InvalidState
+    // detach: #12
+    let e12 = try {
+        s.detach(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e12.code == core.ErrorCode.InvalidState
+    // second surface attach: #13
+    let e13 = try {
+        let _s2 = NullRenderer.create_surface(mut d, 8, 8, SurfaceDesc {})?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e13.code == core.ErrorCode.InvalidState
+
+    // Resources and surface state were untouched by the rejected calls.
+    let st = d.stats()
+    assert st.buffers.live == 2
+    assert st.textures.live == 1
+    assert st.samplers.live == 1
+    assert st.shaders.live == 2
+    assert st.pipelines.live == 1
+    assert st.validation_errors == 13
+
+    // After submit (before present) destroying a resource is allowed.
+    f.submit(mut d)?
+    d.destroy_buffer(vb)?
+    s.present(mut d)?
+    let st2 = d.stats()
+    assert st2.buffers.live == 1
+    assert st2.buffers.destroyed == 1
+    assert st2.frames_presented == 1
+
+    d.destroy_buffer(vb2)?
+    d.destroy_texture(t)?
+    d.destroy_sampler(smp)?
+    d.destroy_shader(vs)?
+    d.destroy_shader(fs)?
+    d.destroy_pipeline(pipe)?
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+}
+
+test "render.null destroy reports leaked resources" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let _vb = make_vertex_buffer(mut d)?
+    let _t = d.create_texture(TextureDesc { width: 2, height: 2, format: TextureFormat.Bgra8UnormSrgb })?
+    let final = d.destroy()
+    assert final.leaked_resources == 2
+    assert final.buffers.live == 1
+    assert final.textures.live == 1
+
+    let d2 = NullRenderer.create_device(DeviceDesc {})
+    let b = make_vertex_buffer(mut d2)?
+    d2.destroy_buffer(b)?
+    let final2 = d2.destroy()
+    assert final2.leaked_resources == 0
+    assert final2.buffers.live == 0
+    assert final2.buffers.created == 1
+    assert final2.buffers.destroyed == 1
+}
+
+test "render.backend trait is backend independent" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    assert backend_label(d) == "null"
+    assert d.backend_label() == "null"
+    assert d.is_headless()
+    let st = d.backend_stats()
+    assert st.frames_begun == 0
+    assert st.leaked_resources == 0
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+}
+

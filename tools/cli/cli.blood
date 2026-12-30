@@ -1,0 +1,314 @@
+namespace bloodengine_cli
+
+/// CLI version reported by `version` / `--version` (contract: docs/cli_contract.md).
+pub const VERSION: str = "0.1.0"
+
+/// Global output format selected with `--format text|json`.
+@derive(Copy, Eq, Hash, Show)
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+/// Pure result of one CLI invocation: process exit code plus captured streams.
+@derive(Eq, Show)
+pub struct CliOutput {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+const HELP_TEXT: str = r#"bloodengine CLI
+
+Usage:
+  bloodengine <command> [--format text|json]
+  bloodengine --help | -h
+  bloodengine --version
+
+Implemented commands:
+  help      Show this help.
+  version   Print the CLI version.
+
+Planned commands (not implemented in this build):
+  new, build, run, test, check, validate, inspect, capture, profile
+
+Global flags:
+  --format text|json   Select the output format (default: text).
+
+Contract: docs/cli_contract.md
+"#
+
+/// Execute the CLI for `args` (argv without the program name).
+/// Pure: performs no I/O and no project mutation; returns exit code and streams.
+pub fn run(args: Vec<str>) -> CliOutput {
+    let format = OutputFormat.Text
+    let format_seen = false
+    let command: Option<str> = Option.None
+    let failure: Option<core.Error> = Option.None
+    let i = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--format" {
+            if i + 1 >= args.len() {
+                failure = Option.Some(usage_error(
+                    core.ErrorCode.InvalidArgument,
+                    "missing value for --format",
+                    "Use --format text or --format json.",
+                ))
+            } else {
+                let value = args[i + 1]
+                if value == "text" || value == "json" {
+                    if format_seen {
+                        failure = Option.Some(usage_error(
+                            core.ErrorCode.InvalidArgument,
+                            "duplicate --format flag",
+                            "Pass --format at most once: --format text or --format json.",
+                        ))
+                    } else {
+                        format = if value == "json" { OutputFormat.Json } else { OutputFormat.Text }
+                        format_seen = true
+                        i += 2
+                    }
+                } else {
+                    failure = Option.Some(usage_error(
+                        core.ErrorCode.InvalidArgument,
+                        "unknown format '${value}'",
+                        "Use --format text or --format json.",
+                    ))
+                }
+            }
+        } else if arg == "--help" || arg == "-h" {
+            if command.is_some() {
+                failure = Option.Some(unexpected_argument(arg))
+            } else {
+                command = Option.Some("help")
+                i += 1
+            }
+        } else if arg == "--version" {
+            if command.is_some() {
+                failure = Option.Some(unexpected_argument(arg))
+            } else {
+                command = Option.Some("version")
+                i += 1
+            }
+        } else if arg.starts_with("-") {
+            failure = Option.Some(usage_error(
+                core.ErrorCode.InvalidArgument,
+                "unknown flag '${arg}'",
+                "Run 'bloodengine help' to list implemented commands and global flags.",
+            ))
+        } else {
+            if command.is_some() {
+                failure = Option.Some(unexpected_argument(arg))
+            } else {
+                command = Option.Some(arg.clone())
+                i += 1
+            }
+        }
+        if failure.is_some() {
+            break
+        }
+    }
+
+    let has_command = command.is_some()
+    let command_name = if command is .Some(name) { name.clone() } else { "" }
+
+    if failure is .Some(err) {
+        return fail_output(command_name, format, err)
+    }
+    if !has_command {
+        return fail_output("", format, usage_error(
+            core.ErrorCode.InvalidArgument,
+            "missing command",
+            "Run 'bloodengine help' to list implemented commands.",
+        ))
+    }
+    if command_name == "version" {
+        return version_output(format)
+    }
+    if command_name == "help" {
+        return help_output(format)
+    }
+    if is_planned_command(command_name) {
+        return fail_output(command_name, format, usage_error(
+            core.ErrorCode.NotFound,
+            "command '${command_name}' is planned but not implemented in this build",
+            "See docs/cli_contract.md for the command status matrix and target task IDs.",
+        ))
+    }
+    fail_output(command_name, format, usage_error(
+        core.ErrorCode.NotFound,
+        "unknown command '${command_name}'",
+        "Run 'bloodengine help' to list implemented commands.",
+    ))
+}
+
+fn usage_error(code: core.ErrorCode, message: str, suggestion: str) -> core.Error {
+    core.Error.new(code, message).with_suggestion(suggestion)
+}
+
+fn unexpected_argument(arg: str) -> core.Error {
+    usage_error(
+        core.ErrorCode.InvalidArgument,
+        "unexpected argument '${arg}'",
+        "Each invocation accepts one command. Run 'bloodengine help' for usage.",
+    )
+}
+
+fn is_planned_command(name: str) -> bool {
+    if name == "new" { return true }
+    if name == "build" { return true }
+    if name == "run" { return true }
+    if name == "test" { return true }
+    if name == "check" { return true }
+    if name == "validate" { return true }
+    if name == "inspect" { return true }
+    if name == "capture" { return true }
+    if name == "profile" { return true }
+    false
+}
+
+fn version_output(format: OutputFormat) -> CliOutput {
+    if format == OutputFormat.Json {
+        let errors: Vec<WireDiagnostic> = Vec.new()
+        let warnings: Vec<WireDiagnostic> = Vec.new()
+        let data = WireData { version: Option.Some(VERSION.clone()) }
+        let envelope = WireEnvelope {
+            success: true,
+            command: "version",
+            errors: errors,
+            warnings: warnings,
+            data: data,
+        }
+        CliOutput { exit_code: 0, stdout: std.json.encode(envelope), stderr: "" }
+    } else {
+        CliOutput { exit_code: 0, stdout: "bloodengine ${VERSION}\n", stderr: "" }
+    }
+}
+
+fn help_output(format: OutputFormat) -> CliOutput {
+    if format == OutputFormat.Json {
+        let commands: Vec<WireCommand> = Vec.new()
+        commands.push(WireCommand { name: "help", summary: "Show this help." })
+        commands.push(WireCommand { name: "version", summary: "Print the CLI version." })
+        let planned: Vec<str> = Vec.new()
+        planned.push("new")
+        planned.push("build")
+        planned.push("run")
+        planned.push("test")
+        planned.push("check")
+        planned.push("validate")
+        planned.push("inspect")
+        planned.push("capture")
+        planned.push("profile")
+        let errors: Vec<WireDiagnostic> = Vec.new()
+        let warnings: Vec<WireDiagnostic> = Vec.new()
+        let data = WireData { commands: commands, planned_commands: planned }
+        let envelope = WireEnvelope {
+            success: true,
+            command: "help",
+            errors: errors,
+            warnings: warnings,
+            data: data,
+        }
+        CliOutput { exit_code: 0, stdout: std.json.encode(envelope), stderr: "" }
+    } else {
+        CliOutput { exit_code: 0, stdout: HELP_TEXT.clone(), stderr: "" }
+    }
+}
+
+fn fail_output(command: str, format: OutputFormat, err: core.Error) -> CliOutput {
+    if format == OutputFormat.Json {
+        let errors: Vec<WireDiagnostic> = Vec.new()
+        errors.push(wire_diagnostic(err, "error"))
+        let warnings: Vec<WireDiagnostic> = Vec.new()
+        let envelope = WireEnvelope {
+            success: false,
+            command: command.clone(),
+            errors: errors,
+            warnings: warnings,
+            data: WireData {},
+        }
+        CliOutput { exit_code: 2, stdout: std.json.encode(envelope), stderr: "" }
+    } else {
+        CliOutput { exit_code: 2, stdout: "", stderr: format_diagnostic(err, "error") }
+    }
+}
+
+fn format_diagnostic(e: core.Error, severity: str) -> str {
+    let out = "${severity} [${e.code.as_str()}]: ${e.message}\n"
+    if e.suggestion is .Some(s) {
+        out.push("suggestion: ")
+        out.push(s)
+        out.push("\n")
+    }
+    out
+}
+
+fn has_context(ctx: core.ErrorContext) -> bool {
+    ctx.file.is_some() || ctx.field.is_some() || ctx.entity.is_some() || ctx.component.is_some() || ctx.asset.is_some()
+}
+
+fn wire_diagnostic(e: core.Error, severity: str) -> WireDiagnostic {
+    let context: Option<WireContext> = if has_context(e.context) {
+        Option.Some(WireContext {
+            file: e.context.file.clone(),
+            field: e.context.field.clone(),
+            entity: e.context.entity.clone(),
+            component: e.context.component.clone(),
+            asset: e.context.asset.clone(),
+        })
+    } else {
+        Option.None
+    }
+    WireDiagnostic {
+        code: e.code.as_str(),
+        severity: severity.clone(),
+        message: e.message.clone(),
+        suggestion: e.suggestion.clone(),
+        context: context,
+    }
+}
+
+// Wire types below are the JSON envelope contract (docs/cli_contract.md).
+// Field order is declaration order; optional/empty fields are omitted.
+
+@derive(std.Json)
+struct WireContext {
+    @std.Json(omit_empty) file: Option<str> = Option.None
+    @std.Json(omit_empty) field: Option<str> = Option.None
+    @std.Json(omit_empty) entity: Option<str> = Option.None
+    @std.Json(omit_empty) component: Option<str> = Option.None
+    @std.Json(omit_empty) asset: Option<str> = Option.None
+}
+
+@derive(std.Json)
+struct WireDiagnostic {
+    code: str
+    severity: str
+    message: str
+    @std.Json(omit_empty) suggestion: Option<str> = Option.None
+    @std.Json(omit_empty) context: Option<WireContext> = Option.None
+}
+
+@derive(std.Json)
+struct WireCommand {
+    name: str
+    summary: str
+}
+
+@derive(std.Json)
+struct WireData {
+    @std.Json(omit_empty) version: Option<str> = Option.None
+    @std.Json(omit_empty) commands: Vec<WireCommand> = Vec.new()
+    @std.Json(omit_empty) planned_commands: Vec<str> = Vec.new()
+}
+
+@derive(std.Json)
+struct WireEnvelope {
+    success: bool
+    command: str
+    errors: Vec<WireDiagnostic>
+    warnings: Vec<WireDiagnostic>
+    data: WireData
+}

@@ -12,9 +12,20 @@ pub enum ErrorCode {
     MalformedField,
     UnknownField,
     UnknownComponent,
+    MalformedJson,
     CycleDetected,
     InvalidParent,
     AssetNotFound,
+    PlatformInitFailed,
+    PlatformAlreadyInitialized,
+    WindowCreateFailed,
+    InvalidState,
+    DeviceLost,
+    OutOfMemory,
+    ShaderLoadFailed,
+    GpuDeviceCreateFailed,
+    SurfaceAttachFailed,
+    ResourceCreationFailed,
 }
 
 pub fn ErrorCode.as_str(c: ErrorCode) -> str {
@@ -28,9 +39,20 @@ pub fn ErrorCode.as_str(c: ErrorCode) -> str {
         ErrorCode.MalformedField => "MALFORMED_FIELD",
         ErrorCode.UnknownField => "UNKNOWN_FIELD",
         ErrorCode.UnknownComponent => "UNKNOWN_COMPONENT",
+        ErrorCode.MalformedJson => "MALFORMED_JSON",
         ErrorCode.CycleDetected => "CYCLE_DETECTED",
         ErrorCode.InvalidParent => "INVALID_PARENT",
         ErrorCode.AssetNotFound => "ASSET_NOT_FOUND",
+        ErrorCode.PlatformInitFailed => "PLATFORM_INIT_FAILED",
+        ErrorCode.PlatformAlreadyInitialized => "PLATFORM_ALREADY_INITIALIZED",
+        ErrorCode.WindowCreateFailed => "WINDOW_CREATE_FAILED",
+        ErrorCode.InvalidState => "INVALID_STATE",
+        ErrorCode.DeviceLost => "DEVICE_LOST",
+        ErrorCode.OutOfMemory => "OUT_OF_MEMORY",
+        ErrorCode.ShaderLoadFailed => "SHADER_LOAD_FAILED",
+        ErrorCode.GpuDeviceCreateFailed => "GPU_DEVICE_CREATE_FAILED",
+        ErrorCode.SurfaceAttachFailed => "SURFACE_ATTACH_FAILED",
+        ErrorCode.ResourceCreationFailed => "RESOURCE_CREATION_FAILED",
     }
 }
 

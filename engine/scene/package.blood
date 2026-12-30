@@ -1,0 +1,5 @@
+Package {
+    name: "scene"
+    version: "0.1.0"
+    deps: [Dep { name: "core" }, Dep { name: "ecs" }, Dep { name: "math" }]
+}

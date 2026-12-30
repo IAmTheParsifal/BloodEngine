@@ -1,0 +1,187 @@
+namespace physics2d
+
+/// 2D ray. `direction` need not be unit length; queries normalize it internally.
+@derive(Copy, Show)
+pub struct Ray2 {
+    pub origin: math.Vec2,
+    pub direction: math.Vec2,
+}
+
+pub fn Ray2.new(origin: math.Vec2, direction: math.Vec2) -> Ray2 {
+    Ray2 { origin, direction }
+}
+
+/// Surface hit. `distance` is in world units along the normalized ray direction (0..max_distance).
+/// `normal` is the outward unit normal of the shape at `point`.
+@derive(Copy, Show)
+pub struct RayHit2 {
+    pub distance: f32,
+    pub point: math.Vec2,
+    pub normal: math.Vec2,
+}
+
+fn finite_vec2(v: math.Vec2) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y)
+}
+
+fn finite_aabb2(box: Aabb2) -> bool {
+    finite_vec2(box.min) && finite_vec2(box.max)
+}
+
+/// Slab raycast against a closed AABB.
+/// Returns the first entry hit outside the box; if the origin is inside or on the box,
+/// returns the first forward exit surface hit (distance 0 when leaving from the surface).
+/// A zero-length/non-finite direction, non-finite inputs, negative radius-like cutoff
+/// (`max_distance < 0` or NaN), or no hit in `[0, max_distance]` returns None.
+pub fn raycast_aabb2(ray: Ray2, box: Aabb2, max_distance: f32) -> Option<RayHit2> {
+    if max_distance < 0.0 || std.f32.is_nan(max_distance) {
+        return Option.None
+    }
+    if !finite_vec2(ray.origin) || !finite_vec2(ray.direction) || !finite_aabb2(box) {
+        return Option.None
+    }
+    let dir = match math.Vec2.normalized(ray.direction) {
+        Option.Some(d) => d,
+        Option.None => return Option.None,
+    }
+
+    let t_near = std.f32.NEG_INFINITY
+    let t_far = std.f32.INFINITY
+    let near_normal = math.Vec2.zero()
+    let far_normal = math.Vec2.zero()
+
+    if dir.x == 0.0 {
+        if ray.origin.x < box.min.x || ray.origin.x > box.max.x {
+            return Option.None
+        }
+    } else {
+        let inv = 1.0 / dir.x
+        let a = (box.min.x - ray.origin.x) * inv
+        let b = (box.max.x - ray.origin.x) * inv
+        let lo = std.f32.min(a, b)
+        let hi = std.f32.max(a, b)
+        if lo > t_near {
+            t_near = lo
+            near_normal = if dir.x > 0.0 { math.Vec2.new(-1.0, 0.0) } else { math.Vec2.new(1.0, 0.0) }
+        }
+        if hi < t_far {
+            t_far = hi
+            far_normal = if dir.x > 0.0 { math.Vec2.new(1.0, 0.0) } else { math.Vec2.new(-1.0, 0.0) }
+        }
+    }
+
+    if dir.y == 0.0 {
+        if ray.origin.y < box.min.y || ray.origin.y > box.max.y {
+            return Option.None
+        }
+    } else {
+        let inv = 1.0 / dir.y
+        let a = (box.min.y - ray.origin.y) * inv
+        let b = (box.max.y - ray.origin.y) * inv
+        let lo = std.f32.min(a, b)
+        let hi = std.f32.max(a, b)
+        if lo > t_near {
+            t_near = lo
+            near_normal = if dir.y > 0.0 { math.Vec2.new(0.0, -1.0) } else { math.Vec2.new(0.0, 1.0) }
+        }
+        if hi < t_far {
+            t_far = hi
+            far_normal = if dir.y > 0.0 { math.Vec2.new(0.0, 1.0) } else { math.Vec2.new(0.0, -1.0) }
+        }
+    }
+
+    if t_near > t_far || t_far < 0.0 {
+        return Option.None
+    }
+    if t_near <= 0.0 {
+        if t_far > max_distance {
+            return Option.None
+        }
+        Option.Some(RayHit2 {
+            distance: t_far,
+            point: math.Vec2.add(ray.origin, math.Vec2.scale(dir, t_far)),
+            normal: far_normal,
+        })
+    } else {
+        if t_near > max_distance {
+            return Option.None
+        }
+        Option.Some(RayHit2 {
+            distance: t_near,
+            point: math.Vec2.add(ray.origin, math.Vec2.scale(dir, t_near)),
+            normal: near_normal,
+        })
+    }
+}
+
+/// Raycast against a closed circle. Radius <= 0 is not a valid ray target.
+/// Semantics match `raycast_aabb2`: unit-distance output, first entry hit outside,
+/// first forward exit hit when starting inside or on the boundary, normal points outward.
+/// A discriminant within `math.TOLERANCE` below zero is treated as a tangent hit.
+pub fn raycast_circle2(ray: Ray2, circle: Circle2, max_distance: f32) -> Option<RayHit2> {
+    if max_distance < 0.0 || std.f32.is_nan(max_distance) {
+        return Option.None
+    }
+    if !(circle.radius > 0.0) || !std.f32.is_finite(circle.radius) || !finite_vec2(circle.center) {
+        return Option.None
+    }
+    if !finite_vec2(ray.origin) || !finite_vec2(ray.direction) {
+        return Option.None
+    }
+    let dir = match math.Vec2.normalized(ray.direction) {
+        Option.Some(d) => d,
+        Option.None => return Option.None,
+    }
+
+    let oc = math.Vec2.sub(ray.origin, circle.center)
+    let b = math.Vec2.dot(oc, dir)
+    let c = math.Vec2.dot(oc, oc) - circle.radius * circle.radius
+    let discriminant = b * b - c
+    if discriminant < 0.0 - math.TOLERANCE {
+        return Option.None
+    }
+    let root = std.f32.sqrt(std.f32.max(discriminant, 0.0))
+    let t0 = -b - root
+    let t1 = -b + root
+    if t1 < 0.0 {
+        return Option.None
+    }
+    let t = if t0 <= 0.0 { t1 } else { t0 }
+    if t > max_distance {
+        return Option.None
+    }
+    let point = math.Vec2.add(ray.origin, math.Vec2.scale(dir, t))
+    let normal = math.Vec2.normalized(math.Vec2.sub(point, circle.center)) ?? math.Vec2.zero()
+    Option.Some(RayHit2 { distance: t, point, normal })
+}
+
+/// Deterministic nearest-hit fold across shapes: ignores None and negative/non-finite
+/// distances, prefers the smallest non-negative distance, and keeps `a` on an exact tie.
+pub fn nearest_hit2(a: Option<RayHit2>, b: Option<RayHit2>) -> Option<RayHit2> {
+    let a_ok = match a {
+        Option.Some(h) => std.f32.is_finite(h.distance) && h.distance >= 0.0,
+        Option.None => false,
+    }
+    let b_ok = match b {
+        Option.Some(h) => std.f32.is_finite(h.distance) && h.distance >= 0.0,
+        Option.None => false,
+    }
+    if !a_ok {
+        if b_ok {
+            return b
+        }
+        return Option.None
+    }
+    if !b_ok {
+        return a
+    }
+    if a is .Some(ha) {
+        if b is .Some(hb) {
+            if hb.distance < ha.distance {
+                return b
+            }
+            return a
+        }
+    }
+    Option.None
+}

@@ -1,0 +1,53 @@
+namespace physics2d
+
+/// Axis-aligned 2D bounding box in XY (+X right, +Y up).
+/// Constructors keep `min <= max` on each axis. Zero-extent (point/line) boxes are valid.
+@derive(Copy, Show)
+pub struct Aabb2 {
+    pub min: math.Vec2,
+    pub max: math.Vec2,
+}
+
+/// Builds a box from two corners, normalizing inverted corners componentwise.
+pub fn Aabb2.from_min_max(min: math.Vec2, max: math.Vec2) -> Aabb2 {
+    Aabb2 {
+        min: math.Vec2.new(std.f32.min(min.x, max.x), std.f32.min(min.y, max.y)),
+        max: math.Vec2.new(std.f32.max(min.x, max.x), std.f32.max(min.y, max.y)),
+    }
+}
+
+/// Builds a box around `center`. Negative half-extents are normalized to their magnitude.
+pub fn Aabb2.from_center_half_extents(center: math.Vec2, half_extents: math.Vec2) -> Aabb2 {
+    Aabb2.from_min_max(
+        math.Vec2.sub(center, half_extents),
+        math.Vec2.add(center, half_extents),
+    )
+}
+
+/// Closed 2D circle. A zero radius is a point for overlap queries; negative radii are invalid.
+@derive(Copy, Show)
+pub struct Circle2 {
+    pub center: math.Vec2,
+    pub radius: f32,
+}
+
+pub fn Circle2.new(center: math.Vec2, radius: f32) -> Circle2 {
+    Circle2 { center, radius }
+}
+
+/// Closed-set overlap: touching edges and corners count as overlap.
+/// Zero-extent boxes are supported; callers must keep `min <= max` (constructors enforce it).
+pub fn overlap_aabb2(a: Aabb2, b: Aabb2) -> bool {
+    a.min.x <= b.max.x && a.max.x >= b.min.x
+        && a.min.y <= b.max.y && a.max.y >= b.min.y
+}
+
+/// Closed-set overlap: touching circles count as overlap.
+/// Negative radii are invalid and never overlap; radius 0 is a point.
+pub fn overlap_circle2(a: Circle2, b: Circle2) -> bool {
+    if a.radius < 0.0 || b.radius < 0.0 {
+        return false
+    }
+    let r = a.radius + b.radius
+    math.Vec2.length_squared(math.Vec2.sub(a.center, b.center)) <= r * r
+}

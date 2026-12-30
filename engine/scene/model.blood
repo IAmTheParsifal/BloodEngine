@@ -1,0 +1,55 @@
+namespace scene
+
+/// Scene JSON format version written by [[serialize_scene]] and accepted by [[parse_scene]].
+pub const FORMAT_VERSION: u64 = 1
+
+/// 2D sprite component: references an asset by stable logical ID (ADR 0004).
+pub struct Sprite {
+    pub asset: str,
+}
+
+/// Creates a Sprite component referencing logical asset id `asset`.
+pub fn Sprite.new(asset: str) -> Sprite {
+    Sprite { asset: asset.clone() }
+}
+
+/// One entity in the scene data model.
+/// `transform` and `sprite` are `None` when the corresponding component is absent.
+pub struct SceneEntity {
+    pub id: str,
+    pub name: Option<str> = Option.None,
+    pub parent: Option<str> = Option.None,
+    pub transform: Option<math.Transform> = Option.None,
+    pub sprite: Option<Sprite> = Option.None,
+}
+
+/// Creates an entity with stable id `id` and no components.
+pub fn SceneEntity.new(id: str) -> SceneEntity {
+    SceneEntity { id: id.clone() }
+}
+
+/// Versioned scene data model. Entity order is preserved by parsing; serialization emits
+/// entities sorted by `id`.
+pub struct Scene {
+    pub name: str,
+    pub entities: Vec<SceneEntity>,
+}
+
+/// Creates an empty scene with display name `name`.
+pub fn Scene.new(name: str) -> Scene {
+    let entities: Vec<SceneEntity> = Vec.new()
+    Scene { name: name.clone(), entities }
+}
+
+/// Parsing policy for unknown fields and unknown component names.
+/// Default (`strict: false`) ignores them and records a warning; strict mode rejects them.
+@derive(Copy)
+pub struct ParseOptions {
+    pub strict: bool = false,
+}
+
+/// Result of a parse: the scene plus one warning per ignored unknown field/component.
+pub struct ParseOutcome {
+    pub scene: Scene,
+    pub warnings: Vec<core.Error>,
+}

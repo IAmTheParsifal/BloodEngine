@@ -1,0 +1,476 @@
+namespace scene
+
+struct Site {
+    file: str,
+    entity: str,
+    component: str,
+}
+
+fn site_at(file: str, entity: str, component: str) -> Site {
+    Site { file: file.clone(), entity: entity.clone(), component: component.clone() }
+}
+
+fn site_entity(site: Site, entity: str) -> Site {
+    Site { file: site.file.clone(), entity: entity.clone(), component: site.component.clone() }
+}
+
+fn site_component(site: Site, component: str) -> Site {
+    Site { file: site.file.clone(), entity: site.entity.clone(), component: component.clone() }
+}
+
+fn quote3(prefix: str, value: str, suffix: str) -> str {
+    std.text.concat(std.text.concat(prefix, value), suffix)
+}
+
+fn join_path(base: str, key: str) -> str {
+    if base.len() == 0 {
+        return key.clone()
+    }
+    std.text.concat(std.text.concat(base, "."), key)
+}
+
+fn entity_path(index: u64, suffix: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("entities[")
+    b.push_u64(index)
+    b.push_str("]")
+    if suffix.len() > 0 {
+        b.push_str(".")
+        b.push_str(suffix)
+    }
+    b.finish()
+}
+
+fn scene_error(code: core.ErrorCode, message: str, field: str, site: Site) -> core.Error {
+    core.Error {
+        code,
+        message: message.clone(),
+        context: core.ErrorContext {
+            file: if site.file.len() > 0 { Option.Some(site.file.clone()) } else { Option.None },
+            field: if field.len() > 0 { Option.Some(field.clone()) } else { Option.None },
+            entity: if site.entity.len() > 0 { Option.Some(site.entity.clone()) } else { Option.None },
+            component: if site.component.len() > 0 { Option.Some(site.component.clone()) } else { Option.None },
+            asset: Option.None,
+        },
+        suggestion: Option.None,
+    }
+}
+
+fn malformed_json_error(bad: std.json.Bad, file: str) -> core.Error {
+    let message = std.text.concat("malformed JSON: ", bad.format())
+    let base = scene_error(core.ErrorCode.MalformedJson, message, "", site_at(file, "", ""))
+    if bad.field is .Some(f) {
+        return base.with_field(f)
+    }
+    base
+}
+
+fn require_field(
+    node: std.json.DocNode,
+    key: str,
+    base_path: str,
+    site: Site,
+) -> std.json.DocNode fails { core.Error } {
+    if node.get(key) is .Some(child) {
+        return child
+    }
+    let path = join_path(base_path, key)
+    let message = quote3("missing required field '", path, "'")
+    fail scene_error(core.ErrorCode.MissingField, message, path, site)
+}
+
+fn require_string_field(
+    node: std.json.DocNode,
+    key: str,
+    base_path: str,
+    site: Site,
+) -> str fails { core.Error } {
+    let child = require_field(node, key, base_path, site)?
+    let path = join_path(base_path, key)
+    if !child.is_str() {
+        let message = quote3("field '", path, "' must be a string")
+        fail scene_error(core.ErrorCode.MalformedField, message, path, site)
+    }
+    child.as_str() ?? ""
+}
+
+fn optional_string_field(
+    node: std.json.DocNode,
+    key: str,
+    base_path: str,
+    site: Site,
+) -> Option<str> fails { core.Error } {
+    if node.get(key) is .Some(child) {
+        let path = join_path(base_path, key)
+        if !child.is_str() {
+            let message = quote3("field '", path, "' must be a string")
+            fail scene_error(core.ErrorCode.MalformedField, message, path, site)
+        }
+        return Option.Some(child.as_str() ?? "")
+    }
+    Option.None
+}
+
+fn note_unknown(
+    code: core.ErrorCode,
+    message: str,
+    field: str,
+    site: Site,
+    strict: bool,
+    mut warnings: Vec<core.Error>,
+) -> () fails { core.Error } {
+    let err = scene_error(code, message, field, site)
+    if strict {
+        fail err
+    }
+    warnings.push(move err)
+}
+
+fn is_allowed(key: str, allowed: [str]) -> bool {
+    for item in allowed {
+        if key == item {
+            return true
+        }
+    }
+    false
+}
+
+fn check_object_fields(
+    node: std.json.DocNode,
+    allowed: [str],
+    base_path: str,
+    site: Site,
+    strict: bool,
+    mut warnings: Vec<core.Error>,
+) -> () fails { core.Error } {
+    let fields = node.fields()
+    while true {
+        let next = fields.next(node)
+        if next is .Some(f) {
+            let key = f.key_str()
+            if !is_allowed(key, allowed) {
+                let path = join_path(base_path, key)
+                let message = quote3("unknown field '", path, "'")
+                note_unknown(core.ErrorCode.UnknownField, message, path, site, strict, mut warnings)?
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn parse_number_array(
+    node: std.json.DocNode,
+    expected_len: u64,
+    path: str,
+    site: Site,
+) -> Vec<f32> fails { core.Error } {
+    if !node.is_array() {
+        let message = quote3("field '", path, "' must be an array")
+        fail scene_error(core.ErrorCode.MalformedField, message, path, site)
+    }
+    if node.len() != expected_len {
+        let b = std.text.Builder.new()
+        b.push_str("field '")
+        b.push_str(path)
+        b.push_str("' must have exactly ")
+        b.push_u64(expected_len)
+        b.push_str(" numbers")
+        fail scene_error(core.ErrorCode.MalformedField, b.finish(), path, site)
+    }
+    let out: Vec<f32> = Vec.new()
+    let elems = node.elems()
+    while true {
+        let next = elems.next(node)
+        if next is .Some(item) {
+            if !item.is_number() {
+                let message = quote3("field '", path, "' must contain only numbers")
+                fail scene_error(core.ErrorCode.MalformedField, message, path, site)
+            }
+            let wide = item.as_f64() ?? 0.0
+            let narrow = std.f64.to_f32(wide)
+            if !std.f32.is_finite(narrow) {
+                let message = quote3("field '", path, "' must contain finite f32 numbers")
+                fail scene_error(core.ErrorCode.MalformedField, message, path, site)
+            }
+            out.push(move narrow)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn parse_transform(
+    node: std.json.DocNode,
+    path: str,
+    site: Site,
+    strict: bool,
+    mut warnings: Vec<core.Error>,
+) -> math.Transform fails { core.Error } {
+    if !node.is_object() {
+        let message = quote3("component 'Transform' at '", path, "' must be a JSON object")
+        fail scene_error(core.ErrorCode.MalformedField, message, path, site)
+    }
+    check_object_fields(node, ["translation", "rotation", "scale"], path, site, strict, mut warnings)?
+
+    let translation = math.Vec3.zero()
+    if node.get("translation") is .Some(tn) {
+        let field_path = join_path(path, "translation")
+        let vals = parse_number_array(tn, 3, field_path, site)?
+        translation = math.Vec3.new(vals[0], vals[1], vals[2])
+    }
+
+    let rotation = math.Quat.identity()
+    if node.get("rotation") is .Some(rn) {
+        let field_path = join_path(path, "rotation")
+        let vals = parse_number_array(rn, 4, field_path, site)?
+        let raw = math.Quat.new(vals[0], vals[1], vals[2], vals[3])
+        if math.Quat.normalized(raw) is .Some(unit) {
+            rotation = unit
+        } else {
+            let message = quote3("field '", field_path, "' must be a non-zero quaternion")
+            fail scene_error(core.ErrorCode.MalformedField, message, field_path, site)
+        }
+    }
+
+    let scale = math.Vec3.one()
+    if node.get("scale") is .Some(sn) {
+        let field_path = join_path(path, "scale")
+        let vals = parse_number_array(sn, 3, field_path, site)?
+        scale = math.Vec3.new(vals[0], vals[1], vals[2])
+    }
+
+    math.Transform.new(translation, rotation, scale)
+}
+
+fn parse_sprite(
+    node: std.json.DocNode,
+    path: str,
+    site: Site,
+    strict: bool,
+    mut warnings: Vec<core.Error>,
+) -> Sprite fails { core.Error } {
+    if !node.is_object() {
+        let message = quote3("component 'Sprite' at '", path, "' must be a JSON object")
+        fail scene_error(core.ErrorCode.MalformedField, message, path, site)
+    }
+    check_object_fields(node, ["asset"], path, site, strict, mut warnings)?
+    let asset = require_string_field(node, "asset", path, site)?
+    if asset.len() == 0 {
+        let field_path = join_path(path, "asset")
+        let message = quote3("field '", field_path, "' must be a non-empty string")
+        fail scene_error(core.ErrorCode.MalformedField, message, field_path, site)
+    }
+    Sprite.new(asset)
+}
+
+fn parse_entity(
+    node: std.json.DocNode,
+    index: u64,
+    site: Site,
+    strict: bool,
+    mut warnings: Vec<core.Error>,
+    mut id_to_index: Map<str, u64>,
+) -> SceneEntity fails { core.Error } {
+    let base = entity_path(index, "")
+    if !node.is_object() {
+        let message = quote3("entity at '", base, "' must be a JSON object")
+        fail scene_error(core.ErrorCode.MalformedField, message, base, site)
+    }
+
+    let id_node = require_field(node, "id", base, site)?
+    let id_path = join_path(base, "id")
+    if !id_node.is_str() {
+        let message = quote3("field '", id_path, "' must be a string")
+        fail scene_error(core.ErrorCode.MalformedField, message, id_path, site)
+    }
+    let id = id_node.as_str() ?? ""
+    if id.len() == 0 {
+        let message = quote3("field '", id_path, "' must be a non-empty string")
+        fail scene_error(core.ErrorCode.MalformedField, message, id_path, site)
+    }
+    if id_to_index.contains(id) {
+        let message = quote3("duplicate entity id '", id, "'")
+        fail scene_error(core.ErrorCode.DuplicateId, message, id_path, site_entity(site, id))
+    }
+
+    let esite = site_entity(site, id)
+    check_object_fields(node, ["id", "name", "parent", "components"], base, esite, strict, mut warnings)?
+
+    let display_name = optional_string_field(node, "name", base, esite)?
+    let parent = optional_string_field(node, "parent", base, esite)?
+    if parent is .Some(pid) {
+        if pid.len() == 0 {
+            let path = join_path(base, "parent")
+            let message = quote3("field '", path, "' must be a non-empty entity id")
+            fail scene_error(core.ErrorCode.MalformedField, message, path, esite)
+        }
+    }
+
+    let comps = require_field(node, "components", base, esite)?
+    let comps_path = join_path(base, "components")
+    if !comps.is_object() {
+        let message = quote3("field '", comps_path, "' must be a JSON object")
+        fail scene_error(core.ErrorCode.MalformedField, message, comps_path, esite)
+    }
+
+    let transform: Option<math.Transform> = Option.None
+    let sprite: Option<Sprite> = Option.None
+    let comp_fields = comps.fields()
+    while true {
+        let next = comp_fields.next(comps)
+        if next is .Some(f) {
+            let key = f.key_str()
+            let comp_path = join_path(comps_path, key)
+            if key == "Transform" {
+                if transform.is_some() {
+                    let message = quote3("duplicate component 'Transform' at '", comp_path, "'")
+                    fail scene_error(
+                        core.ErrorCode.MalformedField,
+                        message,
+                        comp_path,
+                        site_component(esite, "Transform"),
+                    )
+                }
+                let parsed = parse_transform(f.value, comp_path, site_component(esite, "Transform"), strict, mut warnings)?
+                transform = Option.Some(parsed)
+            } else if key == "Sprite" {
+                if sprite.is_some() {
+                    let message = quote3("duplicate component 'Sprite' at '", comp_path, "'")
+                    fail scene_error(
+                        core.ErrorCode.MalformedField,
+                        message,
+                        comp_path,
+                        site_component(esite, "Sprite"),
+                    )
+                }
+                let parsed = parse_sprite(f.value, comp_path, site_component(esite, "Sprite"), strict, mut warnings)?
+                sprite = Option.Some(parsed)
+            } else {
+                let message = quote3("unknown component '", key, "'")
+                let csite = site_component(esite, key)
+                note_unknown(core.ErrorCode.UnknownComponent, message, comp_path, csite, strict, mut warnings)?
+            }
+        } else {
+            break
+        }
+    }
+
+    let entity = SceneEntity { id, name: display_name, parent, transform, sprite }
+    id_to_index.insert(move entity.id.clone(), move index)
+    entity
+}
+
+fn validate_references(
+    entities: Vec<SceneEntity>,
+    id_to_index: Map<str, u64>,
+    file: str,
+) -> () fails { core.Error } {
+    let n = entities.len()
+    for i in 0..n {
+        let eid = entities[i].id
+        let esite = site_at(file, eid, "")
+        if entities[i].parent is .Some(pid) {
+            let parent_path = entity_path(i, "parent")
+            if id_to_index.lookup(pid).is_none() {
+                let message = quote3("parent '", pid, "' does not exist")
+                fail scene_error(core.ErrorCode.InvalidParent, message, parent_path, esite)
+            }
+            let cursor = i
+            let steps = 0u64
+            while steps < n {
+                if entities[cursor].parent is .Some(link) {
+                    if link == eid {
+                        let message = quote3("entity '", eid, "' is part of a parent cycle")
+                        fail scene_error(core.ErrorCode.CycleDetected, message, parent_path, esite)
+                    }
+                    if id_to_index.lookup(link) is .Some(next) {
+                        cursor = next
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+                steps += 1
+            }
+        }
+    }
+}
+
+/// Parses and validates a v1 scene JSON document. Unknown fields and unknown components are
+/// ignored with warnings in the returned [[ParseOutcome]]. Every error carries the `file`
+/// argument plus field/entity/component context when known. Caller state is never touched.
+pub fn parse_scene_with(text: str, file: str, options: ParseOptions) -> ParseOutcome fails { core.Error } {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch { bad => fail malformed_json_error(bad, file) }
+    let root = doc.root()
+    let rsite = site_at(file, "", "")
+    if !root.is_object() {
+        let message = "scene root must be a JSON object"
+        fail scene_error(core.ErrorCode.MalformedField, message, "", rsite)
+    }
+
+    let warnings: Vec<core.Error> = Vec.new()
+    check_object_fields(root, ["version", "name", "entities"], "", rsite, options.strict, mut warnings)?
+
+    let version_node = require_field(root, "version", "", rsite)?
+    if !version_node.is_number() {
+        let message = "field 'version' must be an integer"
+        fail scene_error(core.ErrorCode.MalformedField, message, "version", rsite)
+    }
+    if version_node.as_u64() is .None {
+        let message = "field 'version' must be an integer"
+        fail scene_error(core.ErrorCode.MalformedField, message, "version", rsite)
+    }
+    let version = version_node.as_u64() ?? 0
+    if version != FORMAT_VERSION {
+        let b = std.text.Builder.new()
+        b.push_str("unsupported scene format version ")
+        b.push_u64(version)
+        b.push_str(" (supported: ")
+        b.push_u64(FORMAT_VERSION)
+        b.push_str(")")
+        fail scene_error(core.ErrorCode.UnsupportedVersion, b.finish(), "version", rsite)
+    }
+
+    let scene_name = require_string_field(root, "name", "", rsite)?
+
+    let entities_node = require_field(root, "entities", "", rsite)?
+    if !entities_node.is_array() {
+        let message = "field 'entities' must be an array"
+        fail scene_error(core.ErrorCode.MalformedField, message, "entities", rsite)
+    }
+
+    let entities: Vec<SceneEntity> = Vec.new()
+    let id_to_index: Map<str, u64> = Map.new()
+    let elems = entities_node.elems()
+    let index = 0u64
+    while true {
+        let next = elems.next(entities_node)
+        if next is .Some(item) {
+            let entity = parse_entity(item, index, rsite, options.strict, mut warnings, mut id_to_index)?
+            entities.push(move entity)
+            index += 1
+        } else {
+            break
+        }
+    }
+
+    validate_references(entities, id_to_index, file)?
+    ParseOutcome { scene: Scene { name: scene_name, entities }, warnings }
+}
+
+/// Parses a scene leniently: unknown fields/components are ignored and warnings discarded.
+pub fn parse_scene(text: str, file: str) -> Scene fails { core.Error } {
+    let outcome = parse_scene_with(text, file, ParseOptions {})?
+    outcome.scene
+}
+
+/// Parses a scene in strict mode: unknown fields/components are rejected.
+pub fn parse_scene_strict(text: str, file: str) -> Scene fails { core.Error } {
+    let outcome = parse_scene_with(text, file, ParseOptions { strict: true })?
+    outcome.scene
+}

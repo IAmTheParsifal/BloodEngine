@@ -1,0 +1,89 @@
+namespace scene
+
+/// Serializes a scene to deterministic compact JSON.
+///
+/// Output rules: root fields `version`, `name`, `entities`; entities ordered by ascending `id`
+/// (byte-wise `std.text.cmp`), independent of their order in `scene.entities`; per entity
+/// `id`, optional `name`, optional `parent`, `components`; components fixed as `Transform`
+/// then `Sprite`; `Transform` fields `translation`, `rotation`, `scale`; `Sprite` field
+/// `asset`. Optional fields are omitted when absent. No trailing newline.
+pub fn serialize_scene(scene: Scene) -> str {
+    let n = scene.entities.len()
+    let order: Vec<u64> = Vec.new()
+    for i in 0..n {
+        order.push(i)
+    }
+    // Selection sort keeps ordering explicit and independent of sort closures.
+    let k = 0u64
+    while k < n {
+        let min = k
+        let j = k + 1
+        while j < n {
+            if std.text.cmp(scene.entities[order[j]].id, scene.entities[order[min]].id) == std.Ordering.Less {
+                min = j
+            }
+            j += 1
+        }
+        if min != k {
+            let tmp = order[k]
+            order[k] = order[min]
+            order[min] = tmp
+        }
+        k += 1
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", FORMAT_VERSION)
+    w.field_str("name", scene.name)
+    w.key("entities")
+    w.begin_array()
+    for pos in 0..n {
+        let idx = order[pos]
+        w.begin_object()
+        w.field_str("id", scene.entities[idx].id)
+        if scene.entities[idx].name is .Some(display_name) {
+            w.field_str("name", display_name)
+        }
+        if scene.entities[idx].parent is .Some(parent_id) {
+            w.field_str("parent", parent_id)
+        }
+        w.key("components")
+        w.begin_object()
+        if scene.entities[idx].transform is .Some(t) {
+            w.key("Transform")
+            w.begin_object()
+            w.key("translation")
+            w.begin_array()
+            w.f32(t.translation.x)
+            w.f32(t.translation.y)
+            w.f32(t.translation.z)
+            w.end_array()
+            w.key("rotation")
+            w.begin_array()
+            w.f32(t.rotation.x)
+            w.f32(t.rotation.y)
+            w.f32(t.rotation.z)
+            w.f32(t.rotation.w)
+            w.end_array()
+            w.key("scale")
+            w.begin_array()
+            w.f32(t.scale.x)
+            w.f32(t.scale.y)
+            w.f32(t.scale.z)
+            w.end_array()
+            w.end_object()
+        }
+        if scene.entities[idx].sprite is .Some(s) {
+            w.key("Sprite")
+            w.begin_object()
+            w.field_str("asset", s.asset)
+            w.end_object()
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

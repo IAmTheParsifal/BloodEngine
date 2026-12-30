@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodengine.dev/schemas/scene.schema.json",
+  "title": "BloodEngine Scene v1",
+  "description": "Version 1 scene document. This schema covers syntax and field shapes; the scene loader additionally enforces semantic rules: entity ids are non-empty and unique within the scene, parent references resolve to existing entity ids without cycles, Transform rotation quaternions are non-zero, numbers fit finite f32, and duplicate component keys are rejected. Unknown fields and components are ignored with warnings by default and rejected in strict mode; this schema uses additionalProperties: true to reflect the lenient default.",
+  "type": "object",
+  "required": ["version", "name", "entities"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Scene format version. Only version 1 is supported; any other integer is rejected with UNSUPPORTED_VERSION."
+    },
+    "name": {
+      "type": "string",
+      "description": "Scene display name."
+    },
+    "entities": {
+      "type": "array",
+      "description": "Scene entities. The loader preserves array order in the scene model; serialization emits entities sorted by ascending id.",
+      "items": { "$ref": "#/$defs/entity" }
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "entity": {
+      "type": "object",
+      "required": ["id", "components"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable scene-local entity id. Must be unique within the scene."
+        },
+        "name": {
+          "type": "string",
+          "description": "Optional display name."
+        },
+        "parent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional id of the parent entity in this scene. Must reference an existing entity id and must not create a cycle."
+        },
+        "components": {
+          "type": "object",
+          "description": "Component map keyed by component type name. Unknown component names are ignored with a warning by default and rejected in strict mode.",
+          "properties": {
+            "Transform": { "$ref": "#/$defs/transform" },
+            "Sprite": { "$ref": "#/$defs/sprite" }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "transform": {
+      "type": "object",
+      "description": "Local TRS transform. Missing fields default to identity: translation [0,0,0], rotation [0,0,0,1], scale [1,1,1]. Every number must fit a finite f32. Rotation is normalized on load and must be non-zero.",
+      "properties": {
+        "translation": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3,
+          "default": [0.0, 0.0, 0.0],
+          "description": "[x, y, z] in meters."
+        },
+        "rotation": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 4,
+          "maxItems": 4,
+          "default": [0.0, 0.0, 0.0, 1.0],
+          "description": "[x, y, z, w] quaternion with w scalar; non-zero, normalized on load."
+        },
+        "scale": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3,
+          "default": [1.0, 1.0, 1.0],
+          "description": "[x, y, z] scale factors."
+        }
+      },
+      "additionalProperties": true
+    },
+    "sprite": {
+      "type": "object",
+      "required": ["asset"],
+      "properties": {
+        "asset": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable logical asset ID, never a source path."
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

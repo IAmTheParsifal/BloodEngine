@@ -1,0 +1,379 @@
+namespace physics2d
+
+fn approx_f(a: f32, b: f32) -> bool {
+    math.approx_eq(a, b, math.TOLERANCE)
+}
+
+fn approx2(a: math.Vec2, b: math.Vec2) -> bool {
+    math.Vec2.approx_eq(a, b, math.TOLERANCE)
+}
+
+fn box2(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Aabb2 {
+    Aabb2.from_min_max(math.Vec2.new(min_x, min_y), math.Vec2.new(max_x, max_y))
+}
+
+fn hit2(distance: f32, marker: f32) -> Option<RayHit2> {
+    Option.Some(RayHit2 {
+        distance,
+        point: math.Vec2.new(marker, 0.0),
+        normal: math.Vec2.new(1.0, 0.0),
+    })
+}
+
+test "Aabb2 constructors normalize corners and preserve degenerate extents" {
+    let a = Aabb2.from_min_max(math.Vec2.new(4.0, 5.0), math.Vec2.new(1.0, -2.0))
+    assert approx2(a.min, math.Vec2.new(1.0, -2.0))
+    assert approx2(a.max, math.Vec2.new(4.0, 5.0))
+
+    let b = Aabb2.from_center_half_extents(math.Vec2.new(2.0, 3.0), math.Vec2.new(-2.0, 1.0))
+    assert approx2(b.min, math.Vec2.new(0.0, 2.0))
+    assert approx2(b.max, math.Vec2.new(4.0, 4.0))
+
+    let point = Aabb2.from_center_half_extents(math.Vec2.new(1.0, 1.0), math.Vec2.zero())
+    assert approx2(point.min, math.Vec2.new(1.0, 1.0))
+    assert approx2(point.max, math.Vec2.new(1.0, 1.0))
+}
+
+test "overlap_aabb2 handles separated, touching, contained, identical and degenerate boxes" {
+    let base = box2(0.0, 0.0, 2.0, 2.0)
+    assert !overlap_aabb2(base, box2(3.0, 0.0, 4.0, 2.0))
+    assert !overlap_aabb2(base, box2(0.0, 3.0, 2.0, 4.0))
+    assert !overlap_aabb2(base, box2(3.0, 3.0, 4.0, 4.0))
+
+    // Closed sets: touching an edge or corner counts as overlap.
+    assert overlap_aabb2(base, box2(2.0, 0.0, 4.0, 2.0))
+    assert overlap_aabb2(base, box2(-2.0, 0.0, 0.0, 2.0))
+    assert overlap_aabb2(base, box2(0.0, 2.0, 2.0, 4.0))
+    assert overlap_aabb2(base, box2(2.0, 2.0, 3.0, 3.0))
+    assert overlap_aabb2(base, box2(0.5, 0.5, 1.5, 1.5))
+    assert overlap_aabb2(base, box2(-1.0, -1.0, 3.0, 3.0))
+    assert overlap_aabb2(base, base)
+
+    let point_inside = box2(1.0, 1.0, 1.0, 1.0)
+    let point_edge = box2(2.0, 1.0, 2.0, 1.0)
+    let point_corner = box2(2.0, 2.0, 2.0, 2.0)
+    let point_outside = box2(2.5, 1.0, 2.5, 1.0)
+    assert overlap_aabb2(base, point_inside)
+    assert overlap_aabb2(base, point_edge)
+    assert overlap_aabb2(base, point_corner)
+    assert !overlap_aabb2(base, point_outside)
+    assert overlap_aabb2(point_inside, base)
+    assert overlap_aabb2(point_inside, point_inside)
+    assert !overlap_aabb2(point_inside, point_outside)
+
+    let line = box2(1.0, 0.0, 1.0, 2.0)
+    assert overlap_aabb2(base, line)
+    assert !overlap_aabb2(base, box2(3.0, 0.0, 3.0, 2.0))
+}
+
+test "overlap_circle2 handles touching, separation, containment, concentric and radii" {
+    let unit = Circle2.new(math.Vec2.zero(), 1.0)
+    assert overlap_circle2(unit, Circle2.new(math.Vec2.new(2.0, 0.0), 1.0))
+    assert !overlap_circle2(unit, Circle2.new(math.Vec2.new(2.001, 0.0), 1.0))
+    assert overlap_circle2(unit, Circle2.new(math.Vec2.new(1.5, 0.0), 1.0))
+    assert overlap_circle2(unit, Circle2.new(math.Vec2.zero(), 3.0))
+    assert overlap_circle2(unit, Circle2.new(math.Vec2.zero(), 1.0))
+    assert overlap_circle2(unit, Circle2.new(math.Vec2.new(10.0, 0.0), 20.0))
+
+    let point = Circle2.new(math.Vec2.new(1.0, 0.0), 0.0)
+    assert overlap_circle2(unit, point)
+    assert overlap_circle2(point, unit)
+    assert overlap_circle2(point, point)
+    assert !overlap_circle2(unit, Circle2.new(math.Vec2.new(1.1, 0.0), 0.0))
+    assert overlap_circle2(Circle2.new(math.Vec2.zero(), 0.0), Circle2.new(math.Vec2.zero(), 0.0))
+    assert !overlap_circle2(unit, Circle2.new(math.Vec2.new(1.0, 0.0), -0.5))
+    assert !overlap_circle2(Circle2.new(math.Vec2.zero(), -1.0), Circle2.new(math.Vec2.zero(), 3.0))
+}
+
+test "raycast_aabb2 returns entry hit, point and outward normal for non-unit direction" {
+    let target = box2(2.0, 1.0, 4.0, 3.0)
+
+    let left = raycast_aabb2(Ray2.new(math.Vec2.new(0.0, 2.0), math.Vec2.new(10.0, 0.0)), target, 10.0)
+    assert left.is_some()
+    if left is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx2(h.point, math.Vec2.new(2.0, 2.0))
+        assert approx2(h.normal, math.Vec2.new(-1.0, 0.0))
+    }
+
+    let right = raycast_aabb2(Ray2.new(math.Vec2.new(6.0, 2.0), math.Vec2.new(-3.0, 0.0)), target, 10.0)
+    assert right.is_some()
+    if right is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx2(h.point, math.Vec2.new(4.0, 2.0))
+        assert approx2(h.normal, math.Vec2.new(1.0, 0.0))
+    }
+
+    let bottom = raycast_aabb2(Ray2.new(math.Vec2.new(3.0, 0.0), math.Vec2.new(0.0, 5.0)), target, 10.0)
+    assert bottom.is_some()
+    if bottom is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx2(h.point, math.Vec2.new(3.0, 1.0))
+        assert approx2(h.normal, math.Vec2.new(0.0, -1.0))
+    }
+}
+
+test "raycast_aabb2 misses, parallel outside and invalid zero directions" {
+    let target = box2(2.0, 1.0, 4.0, 3.0)
+    assert raycast_aabb2(Ray2.new(math.Vec2.new(0.0, 5.0), math.Vec2.new(1.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb2(Ray2.new(math.Vec2.new(0.0, 2.0), math.Vec2.new(-1.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb2(Ray2.new(math.Vec2.new(6.0, 2.0), math.Vec2.new(1.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb2(Ray2.new(math.Vec2.new(1.5, 0.0), math.Vec2.new(0.0, 1.0)), target, 10.0).is_none()
+    assert raycast_aabb2(Ray2.new(math.Vec2.new(0.0, 2.0), math.Vec2.zero()), target, 10.0).is_none()
+    assert raycast_aabb2(Ray2.new(math.Vec2.new(3.0, 2.0), math.Vec2.zero()), target, 10.0).is_none()
+}
+
+test "raycast_aabb2 handles inside, boundary, exit ties and degenerate boxes" {
+    let target = box2(0.0, 0.0, 2.0, 2.0)
+
+    let inside = raycast_aabb2(Ray2.new(math.Vec2.new(0.5, 0.5), math.Vec2.new(1.0, 0.0)), target, 5.0)
+    assert inside.is_some()
+    if inside is .Some(h) {
+        assert approx_f(h.distance, 1.5)
+        assert approx2(h.point, math.Vec2.new(2.0, 0.5))
+        assert approx2(h.normal, math.Vec2.new(1.0, 0.0))
+    }
+
+    // Corner exit tie picks the x face deterministically.
+    let corner = raycast_aabb2(Ray2.new(math.Vec2.new(1.0, 1.0), math.Vec2.new(1.0, 1.0)), target, 5.0)
+    assert corner.is_some()
+    if corner is .Some(h) {
+        assert approx_f(h.distance, std.f32.sqrt(2.0))
+        assert approx2(h.point, math.Vec2.new(2.0, 2.0))
+        assert approx2(h.normal, math.Vec2.new(1.0, 0.0))
+    }
+
+    let outward = raycast_aabb2(Ray2.new(math.Vec2.new(0.0, 1.0), math.Vec2.new(-1.0, 0.0)), target, 5.0)
+    assert outward.is_some()
+    if outward is .Some(h) {
+        assert approx_f(h.distance, 0.0)
+        assert approx2(h.point, math.Vec2.new(0.0, 1.0))
+        assert approx2(h.normal, math.Vec2.new(-1.0, 0.0))
+    }
+
+    let inward = raycast_aabb2(Ray2.new(math.Vec2.new(0.0, 1.0), math.Vec2.new(1.0, 0.0)), target, 5.0)
+    assert inward.is_some()
+    if inward is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx2(h.point, math.Vec2.new(2.0, 1.0))
+        assert approx2(h.normal, math.Vec2.new(1.0, 0.0))
+    }
+
+    let point_box = box2(3.0, 2.0, 3.0, 2.0)
+    let point_hit = raycast_aabb2(Ray2.new(math.Vec2.new(0.0, 2.0), math.Vec2.new(1.0, 0.0)), point_box, 5.0)
+    assert point_hit.is_some()
+    if point_hit is .Some(h) {
+        assert approx_f(h.distance, 3.0)
+        assert approx2(h.point, math.Vec2.new(3.0, 2.0))
+        assert approx2(h.normal, math.Vec2.new(-1.0, 0.0))
+    }
+
+    let line_box = box2(2.0, 1.0, 2.0, 3.0)
+    let line_hit = raycast_aabb2(Ray2.new(math.Vec2.new(0.0, 2.0), math.Vec2.new(1.0, 0.0)), line_box, 5.0)
+    assert line_hit.is_some()
+    if line_hit is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx2(h.point, math.Vec2.new(2.0, 2.0))
+    }
+}
+
+test "raycast_aabb2 handles max_distance, diagonals, grazing hits and non-finite inputs" {
+    let target = box2(2.0, 1.0, 4.0, 3.0)
+    let ray = Ray2.new(math.Vec2.new(0.0, 2.0), math.Vec2.new(1.0, 0.0))
+    assert raycast_aabb2(ray, target, 2.0).is_some()
+    assert raycast_aabb2(ray, target, 1.999).is_none()
+    assert raycast_aabb2(ray, target, 0.0).is_none()
+    assert raycast_aabb2(ray, target, -1.0).is_none()
+
+    let boundary_out = Ray2.new(math.Vec2.new(2.0, 2.0), math.Vec2.new(-1.0, 0.0))
+    let zero_hit = raycast_aabb2(boundary_out, target, 0.0)
+    assert zero_hit.is_some()
+    if zero_hit is .Some(h) {
+        assert approx_f(h.distance, 0.0)
+    }
+    assert raycast_aabb2(boundary_out, target, -0.1).is_none()
+
+    let diag_box = box2(1.0, 0.5, 2.0, 3.0)
+    let diag = raycast_aabb2(Ray2.new(math.Vec2.zero(), math.Vec2.new(1.0, 2.0)), diag_box, 5.0)
+    assert diag.is_some()
+    if diag is .Some(h) {
+        assert approx_f(h.distance, std.f32.sqrt(5.0))
+        assert approx2(h.point, math.Vec2.new(1.0, 2.0))
+        assert approx2(h.normal, math.Vec2.new(-1.0, 0.0))
+    }
+
+    let corner_box = box2(0.0, 0.0, 1.0, 1.0)
+    let grazing_corner = raycast_aabb2(Ray2.new(math.Vec2.new(-1.0, 1.0), math.Vec2.new(1.0, -1.0)), corner_box, 5.0)
+    assert grazing_corner.is_some()
+    if grazing_corner is .Some(h) {
+        assert approx_f(h.distance, std.f32.sqrt(2.0))
+        assert approx2(h.point, math.Vec2.new(0.0, 0.0))
+        assert approx2(h.normal, math.Vec2.new(-1.0, 0.0))
+    }
+
+    let grazing_edge = raycast_aabb2(Ray2.new(math.Vec2.new(-1.0, 1.0), math.Vec2.new(1.0, 0.0)), corner_box, 5.0)
+    assert grazing_edge.is_some()
+    if grazing_edge is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx2(h.point, math.Vec2.new(0.0, 1.0))
+        assert approx2(h.normal, math.Vec2.new(-1.0, 0.0))
+    }
+
+    assert raycast_aabb2(Ray2.new(math.Vec2.new(std.f32.NAN, 2.0), math.Vec2.new(1.0, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb2(Ray2.new(math.Vec2.new(0.0, 2.0), math.Vec2.new(std.f32.NAN, 0.0)), target, 10.0).is_none()
+    assert raycast_aabb2(ray, target, std.f32.NAN).is_none()
+    // Built directly: from_min_max uses IEEE NaN-ignoring min/max, which would sanitize NaN away.
+    let nan_box = Aabb2 {
+        min: math.Vec2.new(std.f32.NAN, 1.0),
+        max: math.Vec2.new(4.0, 3.0),
+    }
+    assert raycast_aabb2(ray, nan_box, 10.0).is_none()
+}
+
+test "raycast_circle2 hits, tangent, inside, boundary and non-unit direction" {
+    let circle = Circle2.new(math.Vec2.new(3.0, 0.0), 1.0)
+
+    let front = raycast_circle2(Ray2.new(math.Vec2.zero(), math.Vec2.new(5.0, 0.0)), circle, 10.0)
+    assert front.is_some()
+    if front is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx2(h.point, math.Vec2.new(2.0, 0.0))
+        assert approx2(h.normal, math.Vec2.new(-1.0, 0.0))
+    }
+
+    let back = raycast_circle2(Ray2.new(math.Vec2.new(6.0, 0.0), math.Vec2.new(-2.0, 0.0)), circle, 10.0)
+    assert back.is_some()
+    if back is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx2(h.point, math.Vec2.new(4.0, 0.0))
+        assert approx2(h.normal, math.Vec2.new(1.0, 0.0))
+    }
+
+    // 3-4-5 diagonal with a non-unit direction: distance is in world units.
+    let diagonal = Circle2.new(math.Vec2.new(3.0, 4.0), 1.0)
+    let diag = raycast_circle2(Ray2.new(math.Vec2.zero(), math.Vec2.new(3.0, 4.0)), diagonal, 10.0)
+    assert diag.is_some()
+    if diag is .Some(h) {
+        assert approx_f(h.distance, 4.0)
+        assert approx2(h.point, math.Vec2.new(2.4, 3.2))
+        assert approx2(h.normal, math.Vec2.new(-0.6, -0.8))
+    }
+
+    let tangent_circle = Circle2.new(math.Vec2.new(1.0, 0.0), 1.0)
+    let tangent = raycast_circle2(Ray2.new(math.Vec2.new(0.0, 1.0), math.Vec2.new(1.0, 0.0)), tangent_circle, 10.0)
+    assert tangent.is_some()
+    if tangent is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx2(h.point, math.Vec2.new(1.0, 1.0))
+        assert approx2(h.normal, math.Vec2.new(0.0, 1.0))
+    }
+
+    let origin_circle = Circle2.new(math.Vec2.zero(), 2.0)
+    let inside = raycast_circle2(Ray2.new(math.Vec2.new(1.0, 0.0), math.Vec2.new(1.0, 0.0)), origin_circle, 10.0)
+    assert inside.is_some()
+    if inside is .Some(h) {
+        assert approx_f(h.distance, 1.0)
+        assert approx2(h.point, math.Vec2.new(2.0, 0.0))
+        assert approx2(h.normal, math.Vec2.new(1.0, 0.0))
+    }
+
+    let center = raycast_circle2(Ray2.new(math.Vec2.zero(), math.Vec2.new(0.0, 1.0)), origin_circle, 10.0)
+    assert center.is_some()
+    if center is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx2(h.point, math.Vec2.new(0.0, 2.0))
+        assert approx2(h.normal, math.Vec2.new(0.0, 1.0))
+    }
+
+    let outward = raycast_circle2(Ray2.new(math.Vec2.new(2.0, 0.0), math.Vec2.new(1.0, 0.0)), origin_circle, 10.0)
+    assert outward.is_some()
+    if outward is .Some(h) {
+        assert approx_f(h.distance, 0.0)
+        assert approx2(h.point, math.Vec2.new(2.0, 0.0))
+        assert approx2(h.normal, math.Vec2.new(1.0, 0.0))
+    }
+
+    let inward = raycast_circle2(Ray2.new(math.Vec2.new(2.0, 0.0), math.Vec2.new(-1.0, 0.0)), origin_circle, 10.0)
+    assert inward.is_some()
+    if inward is .Some(h) {
+        assert approx_f(h.distance, 4.0)
+        assert approx2(h.point, math.Vec2.new(-2.0, 0.0))
+        assert approx2(h.normal, math.Vec2.new(-1.0, 0.0))
+    }
+}
+
+test "raycast_circle2 misses, cutoff, invalid radius and invalid directions" {
+    let circle = Circle2.new(math.Vec2.new(3.0, 0.0), 1.0)
+    assert raycast_circle2(Ray2.new(math.Vec2.new(0.0, 2.0), math.Vec2.new(1.0, 0.0)), circle, 10.0).is_none()
+    assert raycast_circle2(Ray2.new(math.Vec2.zero(), math.Vec2.new(-1.0, 0.0)), circle, 10.0).is_none()
+    assert raycast_circle2(Ray2.new(math.Vec2.new(5.0, 0.0), math.Vec2.new(1.0, 0.0)), circle, 10.0).is_none()
+    assert raycast_circle2(Ray2.new(math.Vec2.zero(), math.Vec2.zero()), circle, 10.0).is_none()
+
+    let ray = Ray2.new(math.Vec2.zero(), math.Vec2.new(1.0, 0.0))
+    assert raycast_circle2(ray, circle, 2.0).is_some()
+    assert raycast_circle2(ray, circle, 1.999).is_none()
+    assert raycast_circle2(ray, circle, 0.0).is_none()
+    assert raycast_circle2(ray, circle, -1.0).is_none()
+
+    let boundary_out = Ray2.new(math.Vec2.new(2.0, 0.0), math.Vec2.new(-1.0, 0.0))
+    assert raycast_circle2(boundary_out, circle, 0.0).is_some()
+    assert raycast_circle2(boundary_out, circle, -0.1).is_none()
+
+    assert raycast_circle2(ray, Circle2.new(math.Vec2.new(3.0, 0.0), 0.0), 10.0).is_none()
+    assert raycast_circle2(ray, Circle2.new(math.Vec2.new(3.0, 0.0), -1.0), 10.0).is_none()
+    assert raycast_circle2(ray, Circle2.new(math.Vec2.new(3.0, 0.0), std.f32.NAN), 10.0).is_none()
+    assert raycast_circle2(Ray2.new(math.Vec2.new(std.f32.NAN, 0.0), math.Vec2.new(1.0, 0.0)), circle, 10.0).is_none()
+    assert raycast_circle2(Ray2.new(math.Vec2.zero(), math.Vec2.new(std.f32.NAN, 0.0)), circle, 10.0).is_none()
+    assert raycast_circle2(ray, circle, std.f32.NAN).is_none()
+}
+
+test "nearest_hit2 selects nearest non-negative hit with deterministic ties" {
+    assert nearest_hit2(Option.None, Option.None).is_none()
+
+    let only_a = nearest_hit2(hit2(5.0, 5.0), Option.None)
+    assert only_a.is_some()
+    if only_a is .Some(h) {
+        assert approx_f(h.distance, 5.0)
+    }
+
+    let only_b = nearest_hit2(Option.None, hit2(3.0, 3.0))
+    assert only_b.is_some()
+    if only_b is .Some(h) {
+        assert approx_f(h.distance, 3.0)
+    }
+
+    let nearer_b = nearest_hit2(hit2(5.0, 5.0), hit2(3.0, 3.0))
+    assert nearer_b.is_some()
+    if nearer_b is .Some(h) {
+        assert approx_f(h.distance, 3.0)
+        assert approx2(h.point, math.Vec2.new(3.0, 0.0))
+    }
+
+    let tie = nearest_hit2(hit2(3.0, 10.0), hit2(3.0, 20.0))
+    assert tie.is_some()
+    if tie is .Some(h) {
+        assert approx2(h.point, math.Vec2.new(10.0, 0.0))
+    }
+
+    let negative_ignored = nearest_hit2(hit2(-1.0, -1.0), hit2(2.0, 2.0))
+    assert negative_ignored.is_some()
+    if negative_ignored is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+    }
+    assert nearest_hit2(hit2(-1.0, -1.0), Option.None).is_none()
+    assert nearest_hit2(hit2(std.f32.NAN, 0.0), hit2(4.0, 4.0)).is_some()
+    assert nearest_hit2(hit2(std.f32.NAN, 0.0), hit2(-2.0, 0.0)).is_none()
+
+    let ray = Ray2.new(math.Vec2.zero(), math.Vec2.new(1.0, 0.0))
+    let far_box = raycast_aabb2(ray, box2(5.0, -1.0, 7.0, 1.0), 10.0)
+    let near_circle = raycast_circle2(ray, Circle2.new(math.Vec2.new(3.0, 0.0), 1.0), 10.0)
+    let mid_circle = raycast_circle2(ray, Circle2.new(math.Vec2.new(4.5, 0.0), 0.5), 10.0)
+    let first = nearest_hit2(far_box, mid_circle)
+    let nearest = nearest_hit2(first, near_circle)
+    assert nearest.is_some()
+    if nearest is .Some(h) {
+        assert approx_f(h.distance, 2.0)
+        assert approx2(h.point, math.Vec2.new(2.0, 0.0))
+        assert approx2(h.normal, math.Vec2.new(-1.0, 0.0))
+    }
+}

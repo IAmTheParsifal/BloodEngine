@@ -1,0 +1,82 @@
+namespace render_api
+
+@derive(Copy)
+struct Slot {
+    generation: u32,
+    alive: bool,
+}
+
+/// Index + generation resource table shared by every renderer resource kind.
+/// A handle resolves only when its slot is in range, alive and its generation matches.
+pub struct Table<Tag> {
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    live: u64,
+    created: u64,
+    destroyed: u64,
+}
+
+pub fn Table.new<Tag>() -> Table<Tag> {
+    let slots: Vec<Slot> = Vec.new()
+    let free: Vec<u32> = Vec.new()
+    Table { slots, free, live: 0, created: 0, destroyed: 0 }
+}
+
+/// Allocates a slot, reusing freed slots with their incremented generation.
+pub fn Table.create<Tag>(mut t: Table<Tag>) -> core.Handle<Tag> {
+    if !t.free.is_empty() {
+        let index = t.free.pop() ?? 0
+        let generation = t.slots[index.to_u64()].generation
+        t.slots[index.to_u64()].alive = true
+        t.live += 1
+        t.created += 1
+        return core.Handle.new(index, generation)
+    }
+    let index = t.slots.len().to_u32()
+    t.slots.push(Slot { generation: 1, alive: true })
+    t.live += 1
+    t.created += 1
+    core.Handle.new(index, 1)
+}
+
+pub fn Table.is_alive<Tag>(t: Table<Tag>, handle: core.Handle<Tag>) -> bool {
+    let idx = handle.index().to_u64()
+    if idx >= t.slots.len() {
+        return false
+    }
+    let slot = t.slots[idx]
+    slot.alive && slot.generation == handle.generation()
+}
+
+/// Releases a live slot and bumps its generation so old handles become stale.
+/// Returns false when the handle is out of range, already destroyed or stale.
+pub fn Table.destroy<Tag>(mut t: Table<Tag>, handle: core.Handle<Tag>) -> bool {
+    if !Table.is_alive(t, handle) {
+        return false
+    }
+    let idx = handle.index().to_u64()
+    let next_generation = t.slots[idx].generation + 1
+    t.slots[idx].alive = false
+    t.slots[idx].generation = next_generation
+    t.free.push(handle.index())
+    t.live -= 1
+    t.destroyed += 1
+    true
+}
+
+pub fn Table.counts<Tag>(t: Table<Tag>) -> ResourceCounts {
+    ResourceCounts { live: t.live.to_u32(), created: t.created, destroyed: t.destroyed }
+}
+
+/// Actionable INVALID_HANDLE error explaining why `handle` does not resolve.
+pub fn Table.invalid_error<Tag>(t: Table<Tag>, handle: core.Handle<Tag>, kind: str) -> core.Error {
+    let idx = handle.index().to_u64()
+    if idx >= t.slots.len() {
+        return core.Error.invalid_handle("${kind} handle slot ${handle.index()} is out of range").with_field("handle")
+    }
+    let slot = t.slots[idx]
+    if !slot.alive {
+        return core.Error.invalid_handle("${kind} handle slot ${handle.index()} generation ${handle.generation()} is stale or already destroyed").with_field("handle")
+    }
+    core.Error.invalid_handle("${kind} handle slot ${handle.index()} generation ${handle.generation()} does not match current generation ${slot.generation}").with_field("handle")
+}

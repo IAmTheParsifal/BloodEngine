@@ -1,0 +1,784 @@
+namespace render_api
+
+/// Backend-independent renderer interface. The null backend's `Device` implements it;
+/// the future SDL_GPU backend implements the same trait so callers can stay generic.
+pub trait Backend {
+    fn backend_label(d: Self) -> str
+    fn is_headless(d: Self) -> bool
+    fn backend_stats(d: Self) -> RenderStats
+}
+
+/// Generic helper demonstrating backend-independent use of `Backend`.
+pub fn backend_label<B: Backend>(b: B) -> str {
+    b.backend_label()
+}
+
+/// Marker type for the headless null backend. Construct a device with
+/// `NullRenderer.create_device` and a surface with `NullRenderer.create_surface`.
+@derive(Copy, Eq, Show)
+pub struct NullRenderer {}
+
+/// Owns every resource created from it plus the single attached surface and the
+/// recorded frames. Never touches a GPU, window, display or audio device.
+pub struct Device {
+    debug_name: str,
+    buffers: Table<BufferTag>,
+    textures: Table<TextureTag>,
+    samplers: Table<SamplerTag>,
+    shaders: Table<ShaderTag>,
+    pipelines: Table<PipelineTag>,
+    frames_begun: u64,
+    frames_submitted: u64,
+    frames_presented: u64,
+    frames_skipped: u64,
+    passes: u64,
+    draws: u64,
+    vertices: u64,
+    indices: u64,
+    validation_errors: u64,
+    frame_active: bool,
+    frame_submitted: bool,
+    surface_attached: bool,
+    recorded: Vec<FrameRecord>,
+}
+
+/// Creates a headless null device. Infallible: no GPU or OS resources are touched.
+pub fn NullRenderer.create_device(desc: DeviceDesc) -> Device {
+    let buffers: Table<BufferTag> = Table.new()
+    let textures: Table<TextureTag> = Table.new()
+    let samplers: Table<SamplerTag> = Table.new()
+    let shaders: Table<ShaderTag> = Table.new()
+    let pipelines: Table<PipelineTag> = Table.new()
+    let recorded: Vec<FrameRecord> = Vec.new()
+    Device {
+        debug_name: desc.debug_name.clone(),
+        buffers,
+        textures,
+        samplers,
+        shaders,
+        pipelines,
+        frames_begun: 0,
+        frames_submitted: 0,
+        frames_presented: 0,
+        frames_skipped: 0,
+        passes: 0,
+        draws: 0,
+        vertices: 0,
+        indices: 0,
+        validation_errors: 0,
+        frame_active: false,
+        frame_submitted: false,
+        surface_attached: false,
+        recorded,
+    }
+}
+
+/// Creates the single surface supported per device. Fails INVALID_ARGUMENT for zero
+/// dimensions and INVALID_STATE when a surface is already attached (or a frame is active).
+pub fn NullRenderer.create_surface(
+    mut d: Device,
+    width: u32,
+    height: u32,
+    desc: SurfaceDesc,
+) -> Surface fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot attach a surface while a frame is active")
+    }
+    if d.surface_attached {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "device already has a surface attached (single surface per device)")
+    }
+    if width == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("surface width must be non-zero").with_field("width")
+    }
+    if height == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("surface height must be non-zero").with_field("height")
+    }
+    d.surface_attached = true
+    Surface { width, height, present_mode: desc.present_mode }
+}
+
+pub fn Device.info(d: Device) -> DeviceInfo {
+    let format = if d.surface_attached { "rgba8unorm" } else { "" }
+    DeviceInfo { backend: "null", adapter_name: "null", swapchain_format: format }
+}
+
+pub fn Device.is_device_lost(d: Device) -> bool {
+    false
+}
+
+/// Null backend has no queued GPU work; always succeeds.
+pub fn Device.wait_idle(mut d: Device) -> () {
+    ()
+}
+
+pub fn Device.stats(d: Device) -> RenderStats {
+    RenderStats {
+        frames_begun: d.frames_begun,
+        frames_submitted: d.frames_submitted,
+        frames_presented: d.frames_presented,
+        frames_skipped: d.frames_skipped,
+        passes: d.passes,
+        draws: d.draws,
+        vertices: d.vertices,
+        indices: d.indices,
+        buffers: Table.counts(d.buffers),
+        textures: Table.counts(d.textures),
+        samplers: Table.counts(d.samplers),
+        shaders: Table.counts(d.shaders),
+        pipelines: Table.counts(d.pipelines),
+        validation_errors: d.validation_errors,
+        leaked_resources: 0,
+    }
+}
+
+/// Shuts the device down and returns final stats; `leaked_resources` is the number of
+/// user resources still live at destroy time (all resource tables are released here).
+pub fn Device.destroy(move d: Device) -> RenderStats {
+    let final = Device.stats(d)
+    let leaked = final.buffers.live + final.textures.live + final.samplers.live
+        + final.shaders.live + final.pipelines.live
+    RenderStats { leaked_resources: leaked, ..final }
+}
+
+impl Backend for Device {
+    fn backend_label(d: Device) -> str {
+        "null"
+    }
+
+    fn is_headless(d: Device) -> bool {
+        true
+    }
+
+    fn backend_stats(d: Device) -> RenderStats {
+        Device.stats(d)
+    }
+}
+
+// ---- Recorded frame accessors (BE-018) ----
+
+pub fn Device.frame_count(d: Device) -> u64 {
+    d.recorded.len()
+}
+
+pub fn Device.frame_width(d: Device, frame: u64) -> Option<u32> {
+    if frame >= d.recorded.len() {
+        return Option.None
+    }
+    Option.Some(d.recorded[frame].width())
+}
+
+pub fn Device.frame_height(d: Device, frame: u64) -> Option<u32> {
+    if frame >= d.recorded.len() {
+        return Option.None
+    }
+    Option.Some(d.recorded[frame].height())
+}
+
+pub fn Device.frame_pass_count(d: Device, frame: u64) -> u32 {
+    if frame >= d.recorded.len() {
+        return 0
+    }
+    d.recorded[frame].pass_count()
+}
+
+pub fn Device.frame_draw_count(d: Device, frame: u64) -> u32 {
+    if frame >= d.recorded.len() {
+        return 0
+    }
+    d.recorded[frame].draw_count()
+}
+
+pub fn Device.frame_pass(d: Device, frame: u64, pass: u32) -> Option<PassRecord> {
+    if frame >= d.recorded.len() {
+        return Option.None
+    }
+    d.recorded[frame].pass(pass)
+}
+
+pub fn Device.frame_draw(d: Device, frame: u64, draw: u32) -> Option<DrawRecord> {
+    if frame >= d.recorded.len() {
+        return Option.None
+    }
+    d.recorded[frame].draw(draw)
+}
+
+// ---- Surface ----
+
+/// The single window surface attached to a device. Holds drawable pixel size and
+/// presentation mode; (0, h) or (w, 0) means minimized.
+@derive(Copy, Eq, Show)
+pub struct Surface {
+    width: u32,
+    height: u32,
+    present_mode: PresentMode,
+}
+
+pub fn Surface.width(s: Surface) -> u32 {
+    s.width
+}
+
+pub fn Surface.height(s: Surface) -> u32 {
+    s.height
+}
+
+pub fn Surface.present_mode(s: Surface) -> PresentMode {
+    s.present_mode
+}
+
+pub fn Surface.is_minimized(s: Surface) -> bool {
+    s.width == 0 || s.height == 0
+}
+
+/// Updates the drawable pixel size. Zero in either dimension means minimized; the next
+/// `begin_frame` then returns `None` and counts a skipped frame.
+pub fn Surface.notify_resized(mut s: Surface, mut d: Device, pixel_width: u32, pixel_height: u32) -> () fails { core.Error } {
+    if !d.surface_attached {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "notify_resized requires an attached surface")
+    }
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot resize while a frame is active")
+    }
+    s.width = pixel_width
+    s.height = pixel_height
+}
+
+/// Detaches the surface from the device. Fails INVALID_STATE while a frame is active.
+pub fn Surface.detach(s: Surface, mut d: Device) -> () fails { core.Error } {
+    if !d.surface_attached {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "no surface is attached")
+    }
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot detach a surface while a frame is active")
+    }
+    d.surface_attached = false
+}
+
+/// Begins a frame. Returns `None` (non-fatal skip) when the surface is minimized or has
+/// zero size; fails INVALID_STATE when a frame is active, awaiting present, or detached.
+pub fn Surface.begin_frame(s: Surface, mut d: Device) -> Option<Frame> fails { core.Error } {
+    if !d.surface_attached {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "begin_frame requires an attached surface")
+    }
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "a frame is already active; submit it before beginning another")
+    }
+    if d.frame_submitted {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "previous frame must be presented before beginning a new frame")
+    }
+    if s.width == 0 || s.height == 0 {
+        d.frames_skipped += 1
+        return Option.None
+    }
+    d.frame_active = true
+    d.frames_begun += 1
+    Option.Some(make_frame(s.width, s.height))
+}
+
+/// Presents the submitted frame. Fails INVALID_STATE without an attached surface, while
+/// a frame is still being encoded, or when no frame has been submitted.
+pub fn Surface.present(s: Surface, mut d: Device) -> () fails { core.Error } {
+    if !d.surface_attached {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "present requires an attached surface")
+    }
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot present while a frame is active; submit it first")
+    }
+    if !d.frame_submitted {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "present requires a submitted frame")
+    }
+    d.frame_submitted = false
+    d.frames_presented += 1
+    ()
+}
+
+// ---- Frame ----
+
+/// Move-only frame token. Encoding calls validate against the device; `submit` consumes it.
+pub struct Frame {
+    width: u32,
+    height: u32,
+    pass_open: bool,
+    pipeline: Option<core.Handle<PipelineTag>>,
+    vertex_buffer: Option<core.Handle<BufferTag>>,
+    vertex_offset: u64,
+    index_buffer: Option<core.Handle<BufferTag>>,
+    index_offset: u64,
+    clear_color: Option<Color>,
+    depth_test: bool,
+    viewport: Viewport,
+    current_first_draw: u32,
+    passes: Vec<PassRecord>,
+    draws: Vec<DrawRecord>,
+}
+
+fn make_frame(width: u32, height: u32) -> Frame {
+    let passes: Vec<PassRecord> = Vec.new()
+    let draws: Vec<DrawRecord> = Vec.new()
+    Frame {
+        width,
+        height,
+        pass_open: false,
+        pipeline: Option.None,
+        vertex_buffer: Option.None,
+        vertex_offset: 0,
+        index_buffer: Option.None,
+        index_offset: 0,
+        clear_color: Option.None,
+        depth_test: false,
+        viewport: Viewport { x: 0, y: 0, width, height },
+        current_first_draw: 0,
+        passes,
+        draws,
+    }
+}
+
+pub fn Frame.width(f: Frame) -> u32 {
+    f.width
+}
+
+pub fn Frame.height(f: Frame) -> u32 {
+    f.height
+}
+
+pub fn Frame.is_pass_open(f: Frame) -> bool {
+    f.pass_open
+}
+
+/// Opens a render pass. Fails INVALID_STATE if a pass is already open and
+/// INVALID_ARGUMENT for an empty or out-of-frame viewport.
+pub fn Frame.begin_pass(mut f: Frame, mut d: Device, desc: RenderPassDesc) -> () fails { core.Error } {
+    if !d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "begin_pass requires an active frame")
+    }
+    if f.pass_open {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "a render pass is already open; end it before beginning another")
+    }
+    if desc.viewport.width == 0 || desc.viewport.height == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("viewport width and height must be non-zero").with_field("viewport")
+    }
+    let right = desc.viewport.x.to_u64() + desc.viewport.width.to_u64()
+    let bottom = desc.viewport.y.to_u64() + desc.viewport.height.to_u64()
+    if right > f.width.to_u64() || bottom > f.height.to_u64() {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("viewport exceeds the frame size").with_field("viewport")
+    }
+    f.pass_open = true
+    f.pipeline = Option.None
+    f.vertex_buffer = Option.None
+    f.vertex_offset = 0
+    f.index_buffer = Option.None
+    f.index_offset = 0
+    f.clear_color = desc.clear_color
+    f.depth_test = desc.depth_test
+    f.viewport = desc.viewport
+    f.current_first_draw = f.draws.len().to_u32()
+    d.passes += 1
+    ()
+}
+
+/// Closes the open render pass and records it. Fails INVALID_STATE when no pass is open.
+pub fn Frame.end_pass(mut f: Frame, mut d: Device) -> () fails { core.Error } {
+    if !f.pass_open {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "end_pass requires an open render pass")
+    }
+    let draw_count = f.draws.len().to_u32() - f.current_first_draw
+    let record = PassRecord {
+        clear_color: f.clear_color,
+        depth_test: f.depth_test,
+        viewport: f.viewport,
+        first_draw: f.current_first_draw,
+        draw_count,
+    }
+    f.passes.push(record)
+    f.pass_open = false
+    f.pipeline = Option.None
+    f.vertex_buffer = Option.None
+    f.index_buffer = Option.None
+    ()
+}
+
+/// Binds a live pipeline for the open pass. Fails INVALID_STATE outside a pass and
+/// INVALID_HANDLE for a stale, destroyed or out-of-range handle.
+pub fn Frame.bind_pipeline(mut f: Frame, mut d: Device, pipeline: core.Handle<PipelineTag>) -> () fails { core.Error } {
+    if !f.pass_open {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "bind_pipeline requires an open render pass")
+    }
+    if !Table.is_alive(d.pipelines, pipeline) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.pipelines, pipeline, "pipeline")
+    }
+    f.pipeline = Option.Some(pipeline)
+    ()
+}
+
+/// Binds a live vertex buffer. Only slot 0 is supported in this slice.
+pub fn Frame.bind_vertex_buffer(
+    mut f: Frame,
+    mut d: Device,
+    slot: u32,
+    buffer: core.Handle<BufferTag>,
+    offset: u64,
+) -> () fails { core.Error } {
+    if !f.pass_open {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "bind_vertex_buffer requires an open render pass")
+    }
+    if slot != 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("only vertex buffer slot 0 is supported").with_field("slot")
+    }
+    if !Table.is_alive(d.buffers, buffer) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.buffers, buffer, "buffer")
+    }
+    f.vertex_buffer = Option.Some(buffer)
+    f.vertex_offset = offset
+    ()
+}
+
+/// Binds a live index buffer for the open pass.
+pub fn Frame.bind_index_buffer(
+    mut f: Frame,
+    mut d: Device,
+    buffer: core.Handle<BufferTag>,
+    offset: u64,
+) -> () fails { core.Error } {
+    if !f.pass_open {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "bind_index_buffer requires an open render pass")
+    }
+    if !Table.is_alive(d.buffers, buffer) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.buffers, buffer, "buffer")
+    }
+    f.index_buffer = Option.Some(buffer)
+    f.index_offset = offset
+    ()
+}
+
+/// Records a non-indexed draw. Requires an open pass, a bound pipeline and a bound vertex
+/// buffer; zero counts fail INVALID_ARGUMENT.
+pub fn Frame.draw(mut f: Frame, mut d: Device, vertex_count: u32, instance_count: u32) -> () fails { core.Error } {
+    if !f.pass_open {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "draw requires an open render pass")
+    }
+    if vertex_count == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("draw vertex_count must be non-zero").with_field("vertex_count")
+    }
+    if instance_count == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("draw instance_count must be non-zero").with_field("instance_count")
+    }
+    let pipeline = match f.pipeline {
+        Option.Some(p) => p,
+        Option.None => {
+            d.validation_errors += 1
+            fail core.Error.new(core.ErrorCode.InvalidState, "draw requires a bound pipeline")
+        }
+    }
+    let vertex_buffer = match f.vertex_buffer {
+        Option.Some(b) => b,
+        Option.None => {
+            d.validation_errors += 1
+            fail core.Error.new(core.ErrorCode.InvalidState, "draw requires a bound vertex buffer")
+        }
+    }
+    let record = DrawRecord {
+        pipeline,
+        vertex_buffer: Option.Some(vertex_buffer),
+        vertex_offset: f.vertex_offset,
+        index_buffer: Option.None,
+        index_offset: 0,
+        indexed: false,
+        vertex_count,
+        index_count: 0,
+        instance_count,
+    }
+    f.draws.push(record)
+    ()
+}
+
+/// Records an indexed draw. Also requires a bound index buffer; zero counts fail INVALID_ARGUMENT.
+pub fn Frame.draw_indexed(mut f: Frame, mut d: Device, index_count: u32, instance_count: u32) -> () fails { core.Error } {
+    if !f.pass_open {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "draw_indexed requires an open render pass")
+    }
+    if index_count == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("draw_indexed index_count must be non-zero").with_field("index_count")
+    }
+    if instance_count == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("draw_indexed instance_count must be non-zero").with_field("instance_count")
+    }
+    let pipeline = match f.pipeline {
+        Option.Some(p) => p,
+        Option.None => {
+            d.validation_errors += 1
+            fail core.Error.new(core.ErrorCode.InvalidState, "draw_indexed requires a bound pipeline")
+        }
+    }
+    let vertex_buffer = match f.vertex_buffer {
+        Option.Some(b) => b,
+        Option.None => {
+            d.validation_errors += 1
+            fail core.Error.new(core.ErrorCode.InvalidState, "draw_indexed requires a bound vertex buffer")
+        }
+    }
+    let index_buffer = match f.index_buffer {
+        Option.Some(b) => b,
+        Option.None => {
+            d.validation_errors += 1
+            fail core.Error.new(core.ErrorCode.InvalidState, "draw_indexed requires a bound index buffer")
+        }
+    }
+    let record = DrawRecord {
+        pipeline,
+        vertex_buffer: Option.Some(vertex_buffer),
+        vertex_offset: f.vertex_offset,
+        index_buffer: Option.Some(index_buffer),
+        index_offset: f.index_offset,
+        indexed: true,
+        vertex_count: 0,
+        index_count,
+        instance_count,
+    }
+    f.draws.push(record)
+    ()
+}
+
+/// Consumes the frame and submits its recorded passes/draws. Fails INVALID_STATE when no
+/// frame is active or a pass is still open; a failed submit aborts the frame so the
+/// device can begin a fresh one.
+pub fn Frame.submit(move f: Frame, mut d: Device) -> () fails { core.Error } {
+    if !d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "submit requires an active frame")
+    }
+    if f.pass_open {
+        d.frame_active = false
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot submit a frame with an open render pass")
+    }
+    let draw_total = f.draws.len()
+    for i in 0..draw_total {
+        let draw = f.draws[i]
+        if draw.indexed {
+            d.indices += draw.index_count.to_u64() * draw.instance_count.to_u64()
+        } else {
+            d.vertices += draw.vertex_count.to_u64() * draw.instance_count.to_u64()
+        }
+    }
+    let Frame { width, height, passes, draws, .. } = move f
+    let record = FrameRecord { width, height, passes, draws }
+    d.recorded.push(record)
+    d.draws += draw_total
+    d.frame_active = false
+    d.frame_submitted = true
+    d.frames_submitted += 1
+    ()
+}
+
+// ---- Resources ----
+
+fn is_depth_format(format: TextureFormat) -> bool {
+    match format {
+        TextureFormat.D24UnormS8 => true,
+        TextureFormat.D32Float => true,
+        TextureFormat.Rgba8Unorm => false,
+        TextureFormat.Rgba8UnormSrgb => false,
+        TextureFormat.Bgra8Unorm => false,
+        TextureFormat.Bgra8UnormSrgb => false,
+    }
+}
+
+fn vertex_format_size(format: VertexFormat) -> u32 {
+    match format {
+        VertexFormat.Float2 => 8,
+        VertexFormat.Float3 => 12,
+        VertexFormat.Float4 => 16,
+        VertexFormat.Ubyte4Norm => 4,
+    }
+}
+
+/// Creates a buffer. Fails INVALID_STATE while a frame is active and INVALID_ARGUMENT for
+/// zero size or empty usage; the slot is only allocated after validation passes.
+pub fn Device.create_buffer(mut d: Device, desc: BufferDesc) -> core.Handle<BufferTag> fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot create a buffer while a frame is active")
+    }
+    if desc.size == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("buffer size must be non-zero").with_field("size")
+    }
+    if !desc.usage.vertex && !desc.usage.index {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("buffer usage must set vertex and/or index").with_field("usage")
+    }
+    d.buffers.create()
+}
+
+/// Destroys a buffer. Fails INVALID_STATE while a frame is active and INVALID_HANDLE for
+/// stale, double-destroyed or out-of-range handles.
+pub fn Device.destroy_buffer(mut d: Device, buffer: core.Handle<BufferTag>) -> () fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot destroy a buffer while a frame is active")
+    }
+    if !d.buffers.destroy(buffer) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.buffers, buffer, "buffer")
+    }
+    ()
+}
+
+/// Creates a texture. Fails INVALID_STATE while a frame is active, INVALID_ARGUMENT for
+/// zero dimensions or depth formats (user depth targets are deferred).
+pub fn Device.create_texture(mut d: Device, desc: TextureDesc) -> core.Handle<TextureTag> fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot create a texture while a frame is active")
+    }
+    if desc.width == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("texture width must be non-zero").with_field("width")
+    }
+    if desc.height == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("texture height must be non-zero").with_field("height")
+    }
+    if is_depth_format(desc.format) {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("depth formats are not supported for user textures").with_field("format")
+    }
+    d.textures.create()
+}
+
+pub fn Device.destroy_texture(mut d: Device, texture: core.Handle<TextureTag>) -> () fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot destroy a texture while a frame is active")
+    }
+    if !d.textures.destroy(texture) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.textures, texture, "texture")
+    }
+    ()
+}
+
+pub fn Device.create_sampler(mut d: Device, desc: SamplerDesc) -> core.Handle<SamplerTag> fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot create a sampler while a frame is active")
+    }
+    d.samplers.create()
+}
+
+pub fn Device.destroy_sampler(mut d: Device, sampler: core.Handle<SamplerTag>) -> () fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot destroy a sampler while a frame is active")
+    }
+    if !d.samplers.destroy(sampler) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.samplers, sampler, "sampler")
+    }
+    ()
+}
+
+/// Creates a shader. The null backend checks descriptor shape only (non-empty entry point
+/// and code); it never compiles or interprets the blob.
+pub fn Device.create_shader(mut d: Device, desc: ShaderDesc) -> core.Handle<ShaderTag> fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot create a shader while a frame is active")
+    }
+    if desc.entry_point.len() == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("shader entry_point must be non-empty").with_field("entry_point")
+    }
+    if desc.code.len() == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("shader code must be non-empty").with_field("code")
+    }
+    d.shaders.create()
+}
+
+pub fn Device.destroy_shader(mut d: Device, shader: core.Handle<ShaderTag>) -> () fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot destroy a shader while a frame is active")
+    }
+    if !d.shaders.destroy(shader) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.shaders, shader, "shader")
+    }
+    ()
+}
+
+/// Creates a pipeline. Fails INVALID_STATE while a frame is active, INVALID_HANDLE for
+/// invalid shader handles and INVALID_ARGUMENT for a zero stride or an attribute that
+/// exceeds the stride.
+pub fn Device.create_pipeline(mut d: Device, desc: PipelineDesc) -> core.Handle<PipelineTag> fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot create a pipeline while a frame is active")
+    }
+    if !Table.is_alive(d.shaders, desc.vertex_shader) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.shaders, desc.vertex_shader, "vertex shader")
+    }
+    if !Table.is_alive(d.shaders, desc.fragment_shader) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.shaders, desc.fragment_shader, "fragment shader")
+    }
+    if desc.vertex_layout.stride == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("vertex buffer stride must be non-zero").with_field("vertex_layout.stride")
+    }
+    let attr_count = desc.vertex_layout.attributes.len()
+    for i in 0..attr_count {
+        let attr = desc.vertex_layout.attributes[i]
+        let size = vertex_format_size(attr.format).to_u64()
+        if attr.offset.to_u64() + size > desc.vertex_layout.stride.to_u64() {
+            d.validation_errors += 1
+            fail core.Error.invalid_argument("vertex attribute exceeds the vertex buffer stride").with_field("vertex_layout.attributes")
+        }
+    }
+    d.pipelines.create()
+}
+
+pub fn Device.destroy_pipeline(mut d: Device, pipeline: core.Handle<PipelineTag>) -> () fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot destroy a pipeline while a frame is active")
+    }
+    if !d.pipelines.destroy(pipeline) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.pipelines, pipeline, "pipeline")
+    }
+    ()
+}
