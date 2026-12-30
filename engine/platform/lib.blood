@@ -1,0 +1,4 @@
+namespace platform
+
+/// Package placeholder; platform-owned normalized event/window types are implemented here.
+pub const PACKAGE_VERSION: str = "0.1.0"

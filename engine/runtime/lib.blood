@@ -1,0 +1,4 @@
+namespace runtime
+
+/// Package placeholder; BE-019a headless runtime composition is implemented here.
+pub const PACKAGE_VERSION: str = "0.1.0"
