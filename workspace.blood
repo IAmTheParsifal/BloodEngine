@@ -4,6 +4,7 @@ Workspace {
         "engine/math",
         "engine/ecs",
         "engine/scene",
+        "engine/assets",
         "engine/physics/2d",
         "engine/physics/3d",
         "tools/cli",
@@ -12,6 +13,7 @@ Workspace {
         "engine/renderer/3d",
         "engine/runtime",
         "engine/platform",
+        "engine/input",
     ]
     toolchain: "0.0.27"
 }

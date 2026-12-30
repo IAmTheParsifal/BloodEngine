@@ -1230,10 +1230,10 @@ BloodEngine succeeds when an AI coding agent can reliably create, modify, build,
 
 ## 17. Task board (maintained by Agent 0)
 
-**Last updated:** 2026-12-30 (integration batch `e486afb`: core time/fixed-step/lifecycle, 2D broadphase, CLI validate/inspect, camera math; 117/117 VM tests)
+**Last updated:** 2026-12-30 (integration batch `8fb38b0`: core logging/config, platform types, renderer upload commands, headless runtime; 150/150 VM tests)
 **Current milestone:** M0 — Feasibility (Stage A) **and** M1-track pure-logic foundation (explicitly authorized by Agent 0 while native toolchain/SDL3 are unavailable)
 **Toolchain state:** Blood 0.0.27 pinned and verified for `blood check`, `blood lint`, `blood test --engine vm`. Native builds are blocked: Clang/MSVC/Windows SDK and SDL3 are not installed on the build machine. See `AGENTS.md` and `docs/setup.md`.
-**Verified workspace baseline (`e486afb`):** `blood check` PASS, `blood lint` 0 findings, `blood test --engine vm` 117/117 passed (core 25, math 9, ecs 5, scene 10, cli 17, physics2d 18, physics3d 11, render_api 11, render_camera 11). VM-only verification; no native/GPU claim.
+**Verified workspace baseline (`8fb38b0`):** `blood check` PASS, `blood lint` 0 findings, `blood test --engine vm` 150/150 passed (core 37, math 9, ecs 5, scene 10, cli 17, physics2d 18, physics3d 11, platform 8, render_api 15, render_camera 11, runtime 9). VM-only verification; no native/GPU claim.
 **Specialist sessions:** Agent 1–4 are active persistent sessions. Free-model routes were exhausted/unreachable; sessions now run on the paid `deepseek/deepseek-flash` route per project-owner instruction.
 
 ### Milestone status
@@ -1270,14 +1270,23 @@ BloodEngine succeeds when an AI coding agent can reliably create, modify, build,
 | BE-105/106-slice — CLI `validate` and `inspect` over scene JSON | Agent 1 | P0 | CLI skeleton, scene v1 | DONE (`e486afb`) | `tools/cli` `validate [--strict]` + `inspect` (text/JSON), 17 CLI tests, `docs/cli_contract.md` updated. |
 | BE-060/070 — 2D orthographic and 3D perspective camera math | Agent 3 | P0 | render_api slice, math | DONE (`e486afb`) | `engine/renderer/2d` + `engine/renderer/3d` cameras + 11 VM tests, `docs/renderer.md` updated. |
 
-### Round 3 assignments (M1-track, pure logic; dispatched after `e486afb`)
+### Round 3 assignments (DONE, `8fb38b0`)
 
 | Task | Owner | Priority | Dependencies | Status | Deliverable |
 |---|---|---|---|---|---|
-| BE-019a — Headless runtime mode + deterministic harness skeleton | Agent 4 | P0 | core lifecycle/time/fixed-step, render_api NullRenderer | ASSIGNED | `engine/runtime` package (member scaffolded by Agent 0): explicit-dependency headless runtime initializing with NullRenderer, deterministic fixed stepping via `core.FixedStep`/`Clock`, lifecycle init/shutdown with reverse unwind, VM tests; consumes `render_api` recorded frame accessors; docs. |
-| BE-015/016 — Logging categories/sinks + engine configuration | Agent 2 | P1 | core error model | ASSIGNED | `engine/core` additions (`log.blood`, `config.blood` + VM tests): testable in-memory log sinks/levels/categories; config defaults/validation/error reporting; docs update. No workspace manifest edit. |
-| Platform pure type slice (BE-004/005 pre-work) | Agent 1 | P0 | platform boundary proposal | ASSIGNED | `engine/platform` package (member scaffolded by Agent 0): engine-owned window handle, normalized event types (keyboard/mouse/gamepad/window/resize/focus), window metrics, pure helpers/validation + VM tests per approved boundary proposal; no SDL/FFI calls yet; docs. |
-| Renderer uploads/commands slice (BE-052..055 partial) | Agent 3 | P0 | render_api slice | ASSIGNED | `engine/renderer/api`: resource payload/size tables, `write_buffer`/`write_texture`/`push_uniform_data`/`bind_texture`/`clear_color`/`IndexType` (minimal coherent set), NullRenderer recording/validation + tests, `docs/renderer.md` update. No workspace manifest edit. |
+| BE-019a — Headless runtime mode + deterministic harness skeleton | Agent 4 | P0 | core lifecycle/time/fixed-step, render_api NullRenderer | DONE (`8fb38b0`) | `engine/runtime` (`Runtime<H>`, `RuntimeHooks`, `RuntimeConfig`, `step_fixed`/`advance`, lifecycle unwind, stats/recorded-frame accessors), 9 VM tests, `docs/runtime.md`. |
+| BE-015/016 — Logging categories/sinks + engine configuration | Agent 2 | P1 | core error model | DONE (`8fb38b0`) | `engine/core/{log,config}.blood` + 12 VM tests, `docs/core_runtime.md` updated. |
+| Platform pure type slice (BE-004/005 pre-work) | Agent 1 | P0 | platform boundary proposal | DONE (`8fb38b0`) | `engine/platform` window/handle/metrics/event/error/internal types + 8 VM tests, `docs/platform.md`. |
+| Renderer uploads/commands slice (BE-052..055 partial) | Agent 3 | P0 | render_api slice | DONE (`8fb38b0`) | `engine/renderer/api` payload metadata, `write_buffer`/`write_texture`, `push_uniform_data`, `bind_texture`, `IndexType`, extended stats/accessors + 4 new tests, `docs/renderer.md` updated. |
+
+### Round 4 assignments (M1-track, pure logic; dispatched after `8fb38b0`)
+
+| Task | Owner | Priority | Dependencies | Status | Deliverable |
+|---|---|---|---|---|---|
+| BE-036/037 — Asset manifest v1 + stable asset ID registry | Agent 2 | P0 | core, schemas | ASSIGNED | `engine/assets` package (member scaffolded): versioned JSON asset manifest parse/serialize/validate (lenient/strict unknown-field policy, duplicate/malformed errors with file/field/asset context), stable `AssetId` registry independent of source paths, deterministic ordering; `schemas/asset_manifest.schema.json`, `docs/asset_pipeline.md`, VM tests. |
+| BE-080..084-slice — Input state + named action mapping | Agent 4 | P0 | platform event types, core | ASSIGNED | `engine/input` package (member scaffolded): keyboard/mouse/gamepad state from injected `PlatformEvent`s, configurable action map, pressed/held/released transitions, focus-loss/disconnect handling, edge semantics per contract §7.1 (pending edges survive zero-fixed-step frames, consumed by first fixed step); `docs/input.md`, VM tests; deps core + platform. No runtime integration yet. |
+| BE-061-slice — 2D sprite render path over render_api/NullRenderer | Agent 3 | P0 | render_2d camera, render_api slice | ASSIGNED | `engine/renderer/2d` sprite draw path: sprite instances (transform/position/scale/rotation/tint/layer/texture asset handle), Camera2D view-projection uniform via `push_uniform_data`, texture bind, quad vertex/index buffers + pipeline, layer/order sorting, submission through `render_api` `Device`/`Surface`/`Frame`; VM tests against NullRenderer recorded frames; `docs/renderer.md` update. Small additive render_api gaps allowed only if required and reported. |
+| Platform service abstraction + deterministic test backend | Agent 1 | P1 | platform pure types, boundary proposal | ASSIGNED | `engine/platform`: `PlatformBackend` trait + engine-owned `Platform` lifecycle/service API per approved boundary (§5–§7: init/shutdown, create_window/destroy_window, window_metrics, pump_events, native_window_handle seam), deterministic in-memory test backend (injectable events, simulated resize/minimize, failure injection, recorded call order) for runtime/input tests, reverse-order unwind + first-error preservation; `docs/platform.md` update, VM tests. No SDL/FFI. |
 
 **Authorization note:** Because the host lacks Clang/MSVC/Windows SDK and SDL3, Agent 0 authorizes pure-logic engine foundation work that has no native/GPU dependency (tested via `blood check`, `blood lint`, `blood test --engine vm`). Native platform, SDL_GPU spike, and anything requiring compiled binaries remain blocked until the human approves an E:-only toolchain/SDL3 install plan. M0 stays IN PROGRESS; no milestone gate is claimed.
 

@@ -1,0 +1,4 @@
+namespace input
+
+/// Package placeholder; normalized input state and named action mapping are implemented here (BE-080..084).
+pub const PACKAGE_VERSION: str = "0.1.0"

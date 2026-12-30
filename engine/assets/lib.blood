@@ -1,0 +1,4 @@
+namespace assets
+
+/// Package placeholder; asset manifest v1 and stable asset ID registry are implemented here (BE-036/037).
+pub const PACKAGE_VERSION: str = "0.1.0"
