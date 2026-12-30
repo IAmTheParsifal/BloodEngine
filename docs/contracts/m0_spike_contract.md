@@ -51,3 +51,23 @@ Agent 1 proposes (`docs/proposals/platform_graphics_boundary.md`), Agent 3 revie
 ## 5. Escalation
 
 Any missing prerequisite, unverifiable API assumption or conflict with these contracts goes to Agent 0 as a blocker report (attempted, exact error, category, minimal repro, alternatives, decision required). Do not invent a workaround API.
+
+## 6. M0 proposal decisions (Agent 0, 2026-12-30)
+
+Reviewed proposals: `docs/proposals/platform_graphics_boundary.md` (Agent 1, commit `6408afe`) and `docs/proposals/renderer_contract.md` (Agent 3, commit `6dc2842`). The platform↔graphics boundary and the renderer contract are **approved as the M0 contract** with these decisions:
+
+1. **Boundary + naming:** renderer-owned `Device` / `Surface` (attach seam in `render_sdlgpu` facade; `render_api` stays platform-free and native-free). `NativeWindowHandle` is internal to platform ↔ `render_sdlgpu` only. Device is created without a window, then `Surface` attaches to it. One surface per device for M0/Alpha (second attach → `INVALID_STATE`). `notify_resized(0, …)` means minimized; `begin_frame` returns `None` and the frame is skipped non-fatally. Shutdown order unchanged: resources → `Surface.detach` → `Device.destroy` → window destroy → `Platform.shutdown`; init failure unwinds in reverse. Renderer calls are main-thread only. Headless paths never init SDL or create a GPU device. Platform keeps pump-events ownership; the runtime/BE-005 smoke loop calls `notify_resized` before acquiring each frame.
+2. **Error codes:** approve the joint additive list for `core.ErrorCode` (Agent 2 adds with `as_str` + tests): `PLATFORM_INIT_FAILED`, `PLATFORM_ALREADY_INITIALIZED`, `WINDOW_CREATE_FAILED`, `INVALID_STATE`, `DEVICE_LOST`, `OUT_OF_MEMORY`, `SHADER_LOAD_FAILED`, `GPU_DEVICE_CREATE_FAILED`, `SURFACE_ATTACH_FAILED`, `RESOURCE_CREATION_FAILED`. Existing codes are reused where they fit (`INVALID_ARGUMENT`, `INVALID_HANDLE`). `MALFORMED_JSON` was already added by Agent 2 for scene parsing.
+3. **Present mode:** engine-owned `PresentMode { Vsync, Immediate }`, default `Vsync`; an unsupported requested mode fails `INVALID_ARGUMENT` with no silent fallback (verify actual support against the pinned SDL3 in BE-006).
+4. **Shader language/tool:** deferred until BE-006 reports the actual SDL_GPU backend/shader formats available. The renderer contract stays binary-blob agnostic; the exact tool and version are pinned in BE-007/BE-002. No shader-tool assumption is baked into public APIs.
+5. **Formats (swapchain/sRGB/depth/textures):** backend selects a supported 8-bit swapchain format and its depth format, records them in `DeviceInfo`/documentation, and treats texture formats explicitly with no implicit gamma conversion in the API. Straight alpha with `SrcAlpha` / `OneMinusSrcAlpha` blending is the default and must be verified in BE-007. Concrete `TextureFormat` lists wait on SDL3 headers (BE-006).
+6. **2D pixel-space camera:** default `Camera2D` stays +Y-up world with bottom-left world origin; screen-space top-left mapping happens only at the 2D camera API boundary and is verified by an asymmetric sprite test in BE-007.
+7. **Device loss:** stop loop + ordered teardown; no automatic recovery in M0/Alpha.
+8. **M0/Alpha resource scope:** only `push_uniform_data`, textures/samplers and vertex/index buffers with a single active frame. No uniform-buffer resources, offscreen targets, multi-frame-in-flight or render graph until a concrete consumer exists.
+9. **NullRenderer:** recorded-frame accessor concept approved; exact accessor API finalized in BE-018 with Agent 4 review.
+10. **Package layout intent:** `render_api` / `render_common` / `render_2d` / `render_3d` / `render_sdlgpu`; exact manifests in BE-050/BE-001; `render_api` must not depend on platform/native code.
+11. **`WindowHandle` unification** with `core.Handle<T>` is optional and deferred to BE-005; no renderer-facing impact.
+12. **Platform move-only:** keep affine types with `move` parameters (no `linear struct`) until BE-003 verifies Blood 0.0.27 linear semantics.
+13. **Prerequisite installs:** SDL3, shader tools and the native toolchain need human approval, E:-only storage, and entry in `docs/setup.md`; no local machine paths in repo docs.
+
+Open verification gate: BE-006..BE-008 remain NOT RUN until the prerequisites exist. All SDL_GPU symbols, enums, formats and behaviors in the proposals remain unverified assumptions until then.

@@ -38,3 +38,4 @@ Bootstrap inspection of the build machine on 2026-12-30:
 - BE-002: record exact pinned versions and provenance.
 - BE-003: working FFI call compile/link/run + documented conventions.
 - BE-006..BE-008: SDL_GPU feasibility evidence.
+- Platform↔graphics boundary approved by Agent 0 after Agent 3 review (`docs/contracts/m0_spike_contract.md` §6; `docs/proposals/platform_graphics_boundary.md`); implementation still blocked on the prerequisites above.

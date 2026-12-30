@@ -28,6 +28,5 @@
 
 ## Open items
 
-- BE-006..BE-008 feasibility proof and shader workflow documentation.
-- Agent 1/3 boundary proposal (window + GPU device + swapchain + shutdown) to be approved before implementation.
-- Agent 3's renderer API proposal (`docs/proposals/renderer_contract.md`) reviewed by Agent 0 before BE-050.
+- BE-006..BE-008 feasibility proof and shader workflow documentation (blocked: SDL3, shader tools, clang/MSVC/Windows SDK not installed).
+- Platform↔graphics boundary and renderer API contract proposals are approved by Agent 0 (see `docs/contracts/m0_spike_contract.md` §6; `docs/proposals/platform_graphics_boundary.md`, `docs/proposals/renderer_contract.md`). Implementation against them stays gated on the M0 spike prerequisites.
