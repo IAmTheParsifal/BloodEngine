@@ -1,0 +1,172 @@
+namespace ecs
+
+fn expected_failure() -> core.Error {
+    core.Error.new(core.ErrorCode.NotFound, "expected failure did not happen")
+}
+
+test "entities create, destroy, reuse slot and reject stale handles" {
+    let entities = Entities.new()
+    assert Entities.len(entities) == 0
+    let a = entities.create()
+    let b = entities.create()
+    assert a != b
+    assert Entities.len(entities) == 2
+    assert Entities.is_alive(entities, a)
+    assert Entities.is_alive(entities, b)
+    assert a.index() == 0
+    assert b.index() == 1
+    assert a.generation() == 1
+
+    entities.destroy(a)?
+    assert !Entities.is_alive(entities, a)
+    assert Entities.len(entities) == 1
+
+    // Double destroy fails with INVALID_HANDLE.
+    let again = try {
+        entities.destroy(a)?
+        expected_failure()
+    } catch { e => e }
+    assert again.code == core.ErrorCode.InvalidHandle
+
+    // Slot reuse produces a different generation; the stale handle stays dead.
+    let c = entities.create()
+    assert c.index() == 0
+    assert c.generation() == 2
+    assert c != a
+    assert !Entities.is_alive(entities, a)
+    assert Entities.is_alive(entities, c)
+    assert Entities.capacity(entities) == 2
+}
+
+test "destroying an out-of-range entity handle fails cleanly" {
+    let entities = Entities.new()
+    let forged = Entity.from_parts(42, 1)
+    assert !Entities.is_alive(entities, forged)
+    let result = try {
+        entities.destroy(forged)?
+        expected_failure()
+    } catch { e => e }
+    assert result.code == core.ErrorCode.InvalidHandle
+}
+
+test "sparse set add, get, remove keep sparse and dense arrays in sync" {
+    let set: SparseSet<i64> = SparseSet.new()
+    assert set.is_empty()
+    set.add(5, move 50)?
+    set.add(2, move 20)?
+    set.add(9, move 90)?
+    assert set.len() == 3
+    assert set.contains(5) && set.contains(2) && set.contains(9)
+    assert !set.contains(0)
+    assert !set.contains(1000)
+    assert (set.get_copy(2) ?? 0) == 20
+    assert set.get_copy(7).is_none()
+    assert set.indices() == [5u32, 2u32, 9u32]
+
+    // Adding a duplicate component is rejected without corrupting the set.
+    let dup = try {
+        set.add(2, move 21)?
+        expected_failure()
+    } catch { e => e }
+    assert dup.code == core.ErrorCode.InvalidArgument
+    assert (set.get_copy(2) ?? 0) == 20
+
+    // Swap-remove: removing 2 moves 9 into slot 0 of the dense array.
+    let removed = set.remove(2) ?? 0
+    assert removed == 20
+    assert !set.contains(2)
+    assert set.len() == 2
+    assert set.indices() == [5u32, 9u32]
+    assert (set.get_copy(9) ?? 0) == 90
+    assert (set.get_copy(5) ?? 0) == 50
+    assert set.remove(2).is_none()
+
+    // Re-adding to a removed slot works and appends to dense order.
+    set.add(2, move 22)?
+    assert set.indices() == [5u32, 9u32, 2u32]
+    assert (set.get_copy(2) ?? 0) == 22
+}
+
+test "sparse set randomized add/remove sequence preserves invariants" {
+    let set: SparseSet<i64> = SparseSet.new()
+    // Deterministic pseudo-random sequence (no external RNG needed).
+    let mut_state = 12345u64
+    let steps = 200u64
+    for step in 0..steps {
+        mut_state = (mut_state * 1103515245 + 12345) % 97
+        let key = (mut_state % 16).to_u32()
+        let want = set.get_copy(key)
+        if want.is_some() {
+            let removed = set.remove(key)
+            assert removed.is_some()
+            assert !set.contains(key)
+        } else {
+            set.add(key, move step.to_i64())?
+            assert set.contains(key)
+            let got = set.get_copy(key) ?? -1
+            assert got == step.to_i64()
+        }
+        // Count check: dense indices and len always agree and are unique.
+        let ids = set.indices()
+        assert ids.len() == set.len()
+        for i in 0..ids.len() {
+            assert set.contains(ids[i])
+        }
+    }
+    set.clear()
+    assert set.is_empty()
+    assert !set.contains(0)
+}
+
+test "transform hierarchy composes world transforms and rejects cycles" {
+    let entities = Entities.new()
+    let transforms: SparseSet<math.Transform> = SparseSet.new()
+    let hierarchy = TransformHierarchy.new()
+
+    let root = entities.create()
+    let child = entities.create()
+    let grandchild = entities.create()
+    transforms.add(root.index(), move math.Transform.new(math.Vec3.new(10.0, 0.0, 0.0), math.Quat.from_axis_angle(math.Vec3.new(0.0, 0.0, 1.0), std.f32.PI * 0.5), math.Vec3.one()))?
+    transforms.add(child.index(), move math.Transform.new(math.Vec3.new(1.0, 0.0, 0.0), math.Quat.identity(), math.Vec3.new(2.0, 2.0, 2.0)))?
+    transforms.add(grandchild.index(), move math.Transform.new(math.Vec3.new(0.0, 1.0, 0.0), math.Quat.identity(), math.Vec3.one()))?
+
+    hierarchy.set_parent(entities, child, root)?
+    hierarchy.set_parent(entities, grandchild, child)?
+    assert hierarchy.parent_of(child) == Option.Some(root)
+    assert hierarchy.parent_of(root).is_none()
+
+    // root: (10,0,0) rot +90z ; child local (1,0,0) -> root space (0,2,0) -> world (10,2,0)
+    let child_world = hierarchy.world_transform(entities, transforms, child)?
+    assert math.Vec3.approx_eq(child_world.translation, math.Vec3.new(10.0, 1.0, 0.0), math.TOLERANCE)
+    // grandchild local (0,1,0) -> child world scale 2, root rot +90z: rotate((0,2,0)) = (-2,0,0) -> (8,2,0)
+    let g_world = hierarchy.world_transform(entities, transforms, grandchild)?
+    assert math.Vec3.approx_eq(g_world.translation, math.Vec3.new(8.0, 1.0, 0.0), math.TOLERANCE)
+
+    // Self-parent is rejected.
+    let self_cycle = try {
+        hierarchy.set_parent(entities, root, root)?
+        expected_failure()
+    } catch { e => e }
+    assert self_cycle.code == core.ErrorCode.CycleDetected
+    // root -> child -> grandchild -> root would form a cycle.
+    let cycle = try {
+        hierarchy.set_parent(entities, root, grandchild)?
+        expected_failure()
+    } catch { e => e }
+    assert cycle.code == core.ErrorCode.CycleDetected
+    // Dead parent is rejected as INVALID_PARENT.
+    let doomed = entities.create()
+    entities.destroy(doomed)?
+    let dead_parent = try {
+        hierarchy.set_parent(entities, child, doomed)?
+        expected_failure()
+    } catch { e => e }
+    assert dead_parent.code == core.ErrorCode.InvalidParent
+
+    // Detaching from the root removes the parent link.
+    let old_parent = hierarchy.clear_parent(child) ?? grandchild
+    assert old_parent == root
+    assert hierarchy.parent_of(child).is_none()
+    let child_root = hierarchy.world_transform(entities, transforms, child)?
+    assert math.Vec3.approx_eq(child_root.translation, math.Vec3.new(1.0, 0.0, 0.0), math.TOLERANCE)
+}

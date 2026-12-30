@@ -1,0 +1,144 @@
+namespace math
+
+test "Vec2 basic arithmetic and normalization" {
+    let a = Vec2.new(3.0, 4.0)
+    let b = Vec2.new(1.0, 2.0)
+    assert Vec2.approx_eq(Vec2.add(a, b), Vec2.new(4.0, 6.0), TOLERANCE)
+    assert Vec2.approx_eq(Vec2.sub(a, b), Vec2.new(2.0, 2.0), TOLERANCE)
+    assert Vec2.dot(a, b) == 11.0
+    assert approx_eq(Vec2.length(a), 5.0, TOLERANCE)
+    assert approx_eq(Vec2.length_squared(a), 25.0, TOLERANCE)
+    let n = Vec2.normalized(a) ?? Vec2.zero()
+    assert Vec2.approx_eq(n, Vec2.new(0.6, 0.8), TOLERANCE)
+    assert Vec2.normalized(Vec2.zero()).is_none()
+    assert Vec2.approx_eq(Vec2.lerp(a, b, 0.5), Vec2.new(2.0, 3.0), TOLERANCE)
+}
+
+test "Vec3 arithmetic, dot, cross follows right-hand rule" {
+    let x = Vec3.new(1.0, 0.0, 0.0)
+    let y = Vec3.new(0.0, 1.0, 0.0)
+    let z = Vec3.new(0.0, 0.0, 1.0)
+    assert Vec3.approx_eq(Vec3.cross(x, y), z, TOLERANCE)
+    assert Vec3.approx_eq(Vec3.cross(y, z), x, TOLERANCE)
+    assert Vec3.approx_eq(Vec3.cross(z, x), y, TOLERANCE)
+    assert Vec3.cross(x, x).length_squared() == 0.0
+    assert Vec3.dot(x, y) == 0.0
+    assert Vec3.dot(Vec3.new(1.0, 2.0, 3.0), Vec3.new(4.0, -5.0, 6.0)) == 12.0
+    assert Vec3.normalized(Vec3.zero()).is_none()
+    let n = Vec3.normalized(Vec3.new(0.0, 3.0, 4.0)) ?? Vec3.zero()
+    assert Vec3.approx_eq(n, Vec3.new(0.0, 0.6, 0.8), TOLERANCE)
+    assert Vec3.approx_eq(Vec3.negate(Vec3.one()), Vec3.new(-1.0, -1.0, -1.0), TOLERANCE)
+    assert Vec3.approx_eq(Vec3.mul_componentwise(Vec3.new(1.0, 2.0, 3.0), Vec3.new(2.0, 3.0, 4.0)), Vec3.new(2.0, 6.0, 12.0), TOLERANCE)
+}
+
+test "Vec4 arithmetic" {
+    let a = Vec4.new(1.0, 2.0, 3.0, 4.0)
+    let b = Vec4.new(4.0, 3.0, 2.0, 1.0)
+    assert Vec4.dot(a, b) == 20.0
+    assert Vec4.approx_eq(Vec4.add(a, b), Vec4.new(5.0, 5.0, 5.0, 5.0), TOLERANCE)
+    assert Vec4.approx_eq(Vec4.sub(a, b), Vec4.new(-3.0, -1.0, 1.0, 3.0), TOLERANCE)
+    assert Vec4.approx_eq(Vec4.scale(a, 2.0), Vec4.new(2.0, 4.0, 6.0, 8.0), TOLERANCE)
+}
+
+test "Mat3 is column-major and multiplies column vectors" {
+    let m = Mat3.identity()
+    let v = Vec3.new(1.0, 2.0, 3.0)
+    assert Vec3.approx_eq(Mat3.mul_vec3(m, v), v, TOLERANCE)
+
+    let a = Mat3.from_cols(
+        Vec3.new(1.0, 2.0, 3.0),
+        Vec3.new(4.0, 5.0, 6.0),
+        Vec3.new(7.0, 8.0, 9.0),
+    )
+    let scaled = Mat3.mul_vec3(a, Vec3.new(1.0, 0.0, 0.0))
+    assert Vec3.approx_eq(scaled, Vec3.new(1.0, 2.0, 3.0), TOLERANCE)
+    let linear = Mat3.mul_vec3(a, Vec3.new(1.0, 2.0, 3.0))
+    assert Vec3.approx_eq(linear, Vec3.new(30.0, 36.0, 42.0), TOLERANCE)
+    assert Mat3.mul(a, Mat3.identity()).cols[2].z == 9.0
+    let t = Mat3.transpose(a)
+    assert t.cols[1].x == 2.0
+    assert t.cols[0].y == 4.0
+}
+
+test "Mat4 identity, translation, scaling and multiplication order" {
+    let t = Mat4.translation(Vec3.new(1.0, 2.0, 3.0))
+    let p = Vec3.new(10.0, 20.0, 30.0)
+    assert Vec3.approx_eq(Mat4.transform_point(t, p), Vec3.new(11.0, 22.0, 33.0), TOLERANCE)
+    assert Vec3.approx_eq(Mat4.transform_direction(t, p), p, TOLERANCE)
+
+    let s = Mat4.scaling(Vec3.new(2.0, 2.0, 2.0))
+    // M = T * S applies scale first, then translation.
+    let ts = Mat4.mul(t, s)
+    assert Vec3.approx_eq(Mat4.transform_point(ts, Vec3.new(1.0, 0.0, 0.0)), Vec3.new(3.0, 2.0, 3.0), TOLERANCE)
+    // M = S * T applies translation first, then scale.
+    let st = Mat4.mul(s, t)
+    assert Vec3.approx_eq(Mat4.transform_point(st, Vec3.new(1.0, 0.0, 0.0)), Vec3.new(4.0, 4.0, 6.0), TOLERANCE)
+    assert Vec3.approx_eq(Mat4.transform_point(Mat4.mul(t, Mat4.identity()), p), Vec3.new(11.0, 22.0, 33.0), TOLERANCE)
+}
+
+test "Mat4 rotations follow right-handed convention" {
+    let half = std.f32.PI * 0.5
+    let x = Vec3.new(1.0, 0.0, 0.0)
+    let y = Vec3.new(0.0, 1.0, 0.0)
+    let z = Vec3.new(0.0, 0.0, 1.0)
+    assert Vec3.approx_eq(Mat4.transform_direction(Mat4.rotation_z(half), x), y, TOLERANCE)
+    assert Vec3.approx_eq(Mat4.transform_direction(Mat4.rotation_x(half), y), z, TOLERANCE)
+    assert Vec3.approx_eq(Mat4.transform_direction(Mat4.rotation_y(half), z), x, TOLERANCE)
+}
+
+test "Quat axis-angle, composition and matrix conversion" {
+    let half = std.f32.PI * 0.5
+    assert Quat.approx_eq(Quat.from_axis_angle(Vec3.zero(), 1.0), Quat.identity(), TOLERANCE)
+    assert Quat.normalized(Quat.new(0.0, 0.0, 0.0, 0.0)).is_none()
+    assert Quat.approx_eq(Quat.from_axis_angle(Vec3.new(0.0, 0.0, 2.0), 0.0), Quat.identity(), TOLERANCE)
+
+    let qz = Quat.from_axis_angle(Vec3.new(0.0, 0.0, 1.0), half)
+    let qx = Quat.from_axis_angle(Vec3.new(1.0, 0.0, 0.0), half)
+    let x = Vec3.new(1.0, 0.0, 0.0)
+    let y = Vec3.new(0.0, 1.0, 0.0)
+    let z = Vec3.new(0.0, 0.0, 1.0)
+    // +90 degrees around +Z maps +X to +Y.
+    assert Vec3.approx_eq(Quat.rotate_vec3(qz, x), y, TOLERANCE)
+    // x.rotate = qx after qz: X -> Y -> Z.
+    let q = Quat.mul(qx, qz)
+    assert Vec3.approx_eq(Quat.rotate_vec3(q, x), z, TOLERANCE)
+
+    // Matrix built from the quaternion agrees with direct rotation.
+    let m = Mat4.from_quat(qz)
+    assert Vec3.approx_eq(Mat4.transform_direction(m, x), y, TOLERANCE)
+    let qn = Quat.normalized(qz) ?? Quat.identity()
+    assert Quat.approx_eq(qn, qz, TOLERANCE)
+}
+
+test "Transform matrix form agrees with direct point transform" {
+    let t = Transform.new(
+        Vec3.new(1.0, 2.0, 3.0),
+        Quat.from_axis_angle(Vec3.new(0.0, 0.0, 1.0), std.f32.PI * 0.5),
+        Vec3.new(2.0, 2.0, 2.0),
+    )
+    let p = Vec3.new(1.0, 0.0, 0.0)
+    let direct = Transform.transform_point(t, p)
+    let via_matrix = Mat4.transform_point(Transform.to_matrix(t), p)
+    assert Vec3.approx_eq(direct, Vec3.new(1.0, 4.0, 3.0), TOLERANCE)
+    assert Vec3.approx_eq(via_matrix, direct, TOLERANCE)
+    assert Transform.identity().approx_eq(Transform.new(Vec3.zero(), Quat.identity(), Vec3.one()), TOLERANCE)
+}
+
+test "Transform compose applies parent transform to child transform" {
+    let parent = Transform.new(
+        Vec3.new(10.0, 0.0, 0.0),
+        Quat.from_axis_angle(Vec3.new(0.0, 0.0, 1.0), std.f32.PI * 0.5),
+        Vec3.new(2.0, 2.0, 2.0),
+    )
+    let child = Transform.new(Vec3.new(1.0, 0.0, 0.0), Quat.identity(), Vec3.new(3.0, 3.0, 3.0))
+    let world = compose(parent, child)
+    // Child local origin (1,0,0) scaled by 2 -> (2,0,0), rotated 90deg -> (0,2,0), + parent pos -> (10,2,0).
+    assert Vec3.approx_eq(world.translation, Vec3.new(10.0, 2.0, 0.0), TOLERANCE)
+    assert Vec3.approx_eq(world.scale, Vec3.new(6.0, 6.0, 6.0), TOLERANCE)
+    assert Quat.approx_eq(world.rotation, parent.rotation, TOLERANCE)
+    // Matrix of composed transform equals matrix product of parent and child.
+    let m = Transform.to_matrix(world)
+    let expected = Mat4.mul(Transform.to_matrix(parent), Transform.to_matrix(child))
+    let probe = Vec3.new(0.5, -1.0, 2.0)
+    assert Vec3.approx_eq(Mat4.transform_point(m, probe), Mat4.transform_point(expected, probe), TOLERANCE)
+}

@@ -1,0 +1,120 @@
+namespace core
+
+/// Stable machine-readable error codes shared by core, runtime modules and CLI diagnostics.
+@derive(Copy, Eq, Hash, Show)
+pub enum ErrorCode {
+    InvalidArgument,
+    InvalidHandle,
+    NotFound,
+    DuplicateId,
+    UnsupportedVersion,
+    MissingField,
+    MalformedField,
+    UnknownField,
+    UnknownComponent,
+    CycleDetected,
+    InvalidParent,
+    AssetNotFound,
+}
+
+pub fn ErrorCode.as_str(c: ErrorCode) -> str {
+    match c {
+        ErrorCode.InvalidArgument => "INVALID_ARGUMENT",
+        ErrorCode.InvalidHandle => "INVALID_HANDLE",
+        ErrorCode.NotFound => "NOT_FOUND",
+        ErrorCode.DuplicateId => "DUPLICATE_ID",
+        ErrorCode.UnsupportedVersion => "UNSUPPORTED_VERSION",
+        ErrorCode.MissingField => "MISSING_FIELD",
+        ErrorCode.MalformedField => "MALFORMED_FIELD",
+        ErrorCode.UnknownField => "UNKNOWN_FIELD",
+        ErrorCode.UnknownComponent => "UNKNOWN_COMPONENT",
+        ErrorCode.CycleDetected => "CYCLE_DETECTED",
+        ErrorCode.InvalidParent => "INVALID_PARENT",
+        ErrorCode.AssetNotFound => "ASSET_NOT_FOUND",
+    }
+}
+
+/// Structured location/context attached to an error. All fields are optional.
+@derive(Eq, Show)
+pub struct ErrorContext {
+    pub file: Option<str> = Option.None,
+    pub field: Option<str> = Option.None,
+    pub entity: Option<str> = Option.None,
+    pub component: Option<str> = Option.None,
+    pub asset: Option<str> = Option.None,
+}
+
+/// Actionable, machine-readable error value.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: ErrorCode,
+    pub message: str,
+    pub context: ErrorContext = ErrorContext {},
+    pub suggestion: Option<str> = Option.None,
+}
+
+pub fn Error.new(code: ErrorCode, message: str) -> Error {
+    Error { code, message: message.clone() }
+}
+
+pub fn Error.invalid_argument(message: str) -> Error {
+    Error.new(ErrorCode.InvalidArgument, message)
+}
+
+pub fn Error.invalid_handle(message: str) -> Error {
+    Error.new(ErrorCode.InvalidHandle, message)
+}
+
+pub fn Error.with_field(move e: Error, field: str) -> Error {
+    let Error { code, message, context, suggestion } = move e
+    Error {
+        code,
+        message,
+        context: ErrorContext { field: Option.Some(field.clone()), ..context },
+        suggestion,
+    }
+}
+
+pub fn Error.with_file(move e: Error, file: str) -> Error {
+    let Error { code, message, context, suggestion } = move e
+    Error {
+        code,
+        message,
+        context: ErrorContext { file: Option.Some(file.clone()), ..context },
+        suggestion,
+    }
+}
+
+pub fn Error.with_entity(move e: Error, entity: str) -> Error {
+    let Error { code, message, context, suggestion } = move e
+    Error {
+        code,
+        message,
+        context: ErrorContext { entity: Option.Some(entity.clone()), ..context },
+        suggestion,
+    }
+}
+
+pub fn Error.with_component(move e: Error, component: str) -> Error {
+    let Error { code, message, context, suggestion } = move e
+    Error {
+        code,
+        message,
+        context: ErrorContext { component: Option.Some(component.clone()), ..context },
+        suggestion,
+    }
+}
+
+pub fn Error.with_asset(move e: Error, asset: str) -> Error {
+    let Error { code, message, context, suggestion } = move e
+    Error {
+        code,
+        message,
+        context: ErrorContext { asset: Option.Some(asset.clone()), ..context },
+        suggestion,
+    }
+}
+
+pub fn Error.with_suggestion(move e: Error, suggestion: str) -> Error {
+    Error { suggestion: Option.Some(suggestion.clone()), ..e }
+}

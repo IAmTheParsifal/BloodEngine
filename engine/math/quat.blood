@@ -1,0 +1,72 @@
+namespace math
+
+/// Unit quaternion stored (x, y, z, w) with w scalar. Angles are radians (ADR 0004).
+@derive(Copy, Show)
+pub struct Quat {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+pub fn Quat.identity() -> Quat {
+    Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+pub fn Quat.new(x: f32, y: f32, z: f32, w: f32) -> Quat {
+    Quat { x, y, z, w }
+}
+
+/// Rotation of `radians` around `axis`. A zero or non-normalized axis is normalized here;
+/// a zero-length axis yields the identity rotation (documented degenerate-input behavior).
+pub fn Quat.from_axis_angle(axis: Vec3, radians: f32) -> Quat {
+    let unit = Vec3.normalized(axis) ?? Vec3.zero()
+    if Vec3.length_squared(unit) == 0.0 {
+        return Quat.identity()
+    }
+    let half = radians * 0.5
+    let s = std.f32.sin(half)
+    Quat {
+        x: unit.x * s,
+        y: unit.y * s,
+        z: unit.z * s,
+        w: std.f32.cos(half),
+    }
+}
+
+pub fn Quat.length_squared(q: Quat) -> f32 {
+    q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+}
+
+/// Returns None for a zero-length quaternion.
+pub fn Quat.normalized(q: Quat) -> Option<Quat> {
+    let len = std.f32.sqrt(Quat.length_squared(q))
+    if len == 0.0 {
+        return Option.None
+    }
+    let inv = 1.0 / len
+    Option.Some(Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv })
+}
+
+/// Hamilton product: `a.mul(b)` applies `b` first, then `a` (column-vector convention).
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+/// Rotates a vector by a unit quaternion: q * v * q^-1.
+pub fn Quat.rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
+    let qv = Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = Vec3.scale(Vec3.cross(qv, v), 2.0)
+    Vec3.add(Vec3.add(v, Vec3.scale(t, q.w)), Vec3.cross(qv, t))
+}
+
+/// Approximate equality that treats q and -q as the same rotation.
+pub fn Quat.approx_eq(a: Quat, b: Quat, eps: f32) -> bool {
+    let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    approx_eq(std.f32.abs(dot), 1.0, eps)
+}

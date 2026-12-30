@@ -1,0 +1,87 @@
+namespace ecs
+
+/// Entity identity: slot index + generation. Destroyed handles must never resolve
+/// after their slot is reused (ADR 0003).
+@derive(Copy, Eq, Hash, Show)
+pub struct Entity {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn Entity.from_parts(index: u32, generation: u32) -> Entity {
+    Entity { index, generation }
+}
+
+pub fn Entity.index(e: Entity) -> u32 {
+    e.index
+}
+
+pub fn Entity.generation(e: Entity) -> u32 {
+    e.generation
+}
+
+@derive(Copy)
+struct EntitySlot {
+    generation: u32
+    alive: bool
+}
+
+/// Entity registry: creates entities, reuses freed slots with a new generation,
+/// and validates handles on destroy/alive checks.
+pub struct Entities {
+    slots: Vec<EntitySlot>,
+    free: Vec<u32>,
+    alive: u64,
+}
+
+pub fn Entities.new() -> Entities {
+    let slots: Vec<EntitySlot> = Vec.new()
+    let free: Vec<u32> = Vec.new()
+    Entities { slots, free, alive: 0 }
+}
+
+pub fn Entities.create(mut e: Entities) -> Entity {
+    if !e.free.is_empty() {
+        let index = e.free.pop() ?? 0
+        let slot = e.slots[index.to_u64()]
+        e.slots[index.to_u64()].alive = true
+        e.alive += 1
+        return Entity { index, generation: slot.generation }
+    }
+    let index = e.slots.len().to_u32()
+    e.slots.push(EntitySlot { generation: 1, alive: true })
+    e.alive += 1
+    Entity { index, generation: 1 }
+}
+
+pub fn Entities.is_alive(e: Entities, entity: Entity) -> bool {
+    let idx = entity.index().to_u64()
+    if idx >= e.slots.len() {
+        return false
+    }
+    let slot = e.slots[idx]
+    slot.alive && slot.generation == entity.generation()
+}
+
+pub fn Entities.destroy(mut e: Entities, entity: Entity) -> () fails { core.Error } {
+    let idx = entity.index().to_u64()
+    if idx >= e.slots.len() {
+        fail core.Error.invalid_handle("entity handle is out of range")
+    }
+    if !Entities.is_alive(e, entity) {
+        fail core.Error.invalid_handle("entity handle is stale or already destroyed")
+    }
+    let next_generation = e.slots[idx].generation + 1
+    e.slots[idx].alive = false
+    e.slots[idx].generation = next_generation
+    e.free.push(entity.index())
+    e.alive -= 1
+}
+
+pub fn Entities.len(e: Entities) -> u64 {
+    e.alive
+}
+
+pub fn Entities.capacity(e: Entities) -> u64 {
+    e.slots.len()
+}

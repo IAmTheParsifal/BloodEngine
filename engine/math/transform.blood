@@ -1,0 +1,46 @@
+namespace math
+
+/// TRS transform: translation, rotation (unit quaternion), scale. Identity by default.
+@derive(Copy, Show)
+pub struct Transform {
+    pub translation: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    pub rotation: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+}
+
+pub fn Transform.identity() -> Transform {
+    Transform {}
+}
+
+pub fn Transform.new(translation: Vec3, rotation: Quat, scale: Vec3) -> Transform {
+    Transform { translation, rotation, scale }
+}
+
+/// Matrix form: T * R * S (scale first, then rotate, then translate).
+pub fn Transform.to_matrix(t: Transform) -> Mat4 {
+    Mat4.mul(Mat4.mul(Mat4.translation(t.translation), Mat4.from_quat(t.rotation)), Mat4.scaling(t.scale))
+}
+
+pub fn Transform.transform_point(t: Transform, p: Vec3) -> Vec3 {
+    let scaled = Vec3.mul_componentwise(t.scale, p)
+    Vec3.add(t.translation, Quat.rotate_vec3(t.rotation, scaled))
+}
+
+/// Composition of a parent world transform with a child local transform:
+/// position = parent.position + rotate(parent.rotation, parent.scale * child.position);
+/// rotation = parent.rotation * child.rotation; scale = parent.scale * child.scale.
+pub fn compose(parent: Transform, child: Transform) -> Transform {
+    let rotated_child_pos = Quat.rotate_vec3(parent.rotation, Vec3.mul_componentwise(parent.scale, child.translation))
+    let rotation = Quat.normalized(Quat.mul(parent.rotation, child.rotation)) ?? Quat.mul(parent.rotation, child.rotation)
+    Transform {
+        translation: Vec3.add(parent.translation, rotated_child_pos),
+        rotation,
+        scale: Vec3.mul_componentwise(parent.scale, child.scale),
+    }
+}
+
+pub fn Transform.approx_eq(a: Transform, b: Transform, eps: f32) -> bool {
+    Vec3.approx_eq(a.translation, b.translation, eps)
+        && Quat.approx_eq(a.rotation, b.rotation, eps)
+        && Vec3.approx_eq(a.scale, b.scale, eps)
+}

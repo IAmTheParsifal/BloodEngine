@@ -1,0 +1,90 @@
+namespace ecs
+
+/// Parent links between entities. Missing entry means the entity is a root.
+/// Local transforms live in a `SparseSet<math.Transform>` keyed by entity index.
+pub struct TransformHierarchy {
+    parents: Map<Entity, Entity>,
+}
+
+pub fn TransformHierarchy.new() -> TransformHierarchy {
+    let parents: Map<Entity, Entity> = Map.new()
+    TransformHierarchy { parents }
+}
+
+pub fn TransformHierarchy.parent_of(h: TransformHierarchy, child: Entity) -> Option<Entity> {
+    h.parents.lookup(child)
+}
+
+/// Makes `parent` the parent of `child`. Rejects dead/invalid entities and cycles.
+pub fn TransformHierarchy.set_parent(mut h: TransformHierarchy, entities: Entities, child: Entity, parent: Entity) -> () fails { core.Error } {
+    if !Entities.is_alive(entities, child) {
+        fail core.Error.invalid_handle("child entity is not alive")
+    }
+    if !Entities.is_alive(entities, parent) {
+        fail core.Error.new(core.ErrorCode.InvalidParent, "parent entity is not alive")
+    }
+    if child == parent {
+        fail core.Error.new(core.ErrorCode.CycleDetected, "an entity cannot be its own parent")
+    }
+    let cursor = parent
+    while true {
+        if cursor == child {
+            fail core.Error.new(core.ErrorCode.CycleDetected, "parent link would create a cycle")
+        }
+        if TransformHierarchy.parent_of(h, cursor) is .Some(next) {
+            cursor = next
+        } else {
+            break
+        }
+    }
+    h.parents.insert(move child, move parent)
+}
+
+/// Removes the parent link of `child`, returning the previous parent if any.
+pub fn TransformHierarchy.clear_parent(mut h: TransformHierarchy, child: Entity) -> Option<Entity> {
+    h.parents.remove(child)
+}
+
+/// Removes `entity` from the hierarchy: clears its own parent and unlinks any children
+/// (they become roots with their local transforms unchanged).
+pub fn TransformHierarchy.detach_entity(mut h: TransformHierarchy, entity: Entity) -> () {
+    h.parents.remove(entity)
+    let keys: Vec<Entity> = h.parents.keys_view().to_vec()
+    for k in keys {
+        let p = h.parents.lookup(k) ?? k
+        if p == entity && k != entity {
+            h.parents.remove(k)
+        }
+    }
+}
+
+/// World transform of `entity` = parent_world.compose(local) up to the root.
+/// Fails with INVALID_HANDLE for dead entities or entities without a local transform.
+pub fn TransformHierarchy.world_transform(h: TransformHierarchy, entities: Entities, transforms: SparseSet<math.Transform>, entity: Entity) -> math.Transform fails { core.Error } {
+    if !Entities.is_alive(entities, entity) {
+        fail core.Error.invalid_handle("entity is not alive")
+    }
+    let chain: Vec<Entity> = Vec.new()
+    let cursor = entity
+    while true {
+        chain.push(cursor)
+        if TransformHierarchy.parent_of(h, cursor) is .Some(p) {
+            if !Entities.is_alive(entities, p) {
+                fail core.Error.new(core.ErrorCode.InvalidParent, "parent entity is not alive")
+            }
+            cursor = p
+        } else {
+            break
+        }
+    }
+    let acc = math.Transform.identity()
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let e = chain[i]
+        let local_option = SparseSet.get_copy(transforms, e.index())
+        let local = if local_option is .Some(t) { t } else { fail core.Error.invalid_handle("entity has no local transform") }
+        acc = math.compose(acc, local)
+    }
+    acc
+}

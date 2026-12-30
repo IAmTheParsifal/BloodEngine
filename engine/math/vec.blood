@@ -1,0 +1,183 @@
+namespace math
+
+/// Default tolerance for approximate float comparisons in tests and helpers.
+pub const TOLERANCE: f32 = 0.00001
+
+pub fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+/// 2D vector. World/2D convention: +X right, +Y up (ADR 0004).
+@derive(Copy, Show)
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x, y }
+}
+
+pub fn Vec2.zero() -> Vec2 {
+    Vec2 { x: 0.0, y: 0.0 }
+}
+
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn Vec2.scale(v: Vec2, s: f32) -> Vec2 {
+    Vec2 { x: v.x * s, y: v.y * s }
+}
+
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+pub fn Vec2.length_squared(v: Vec2) -> f32 {
+    Vec2.dot(v, v)
+}
+
+pub fn Vec2.length(v: Vec2) -> f32 {
+    std.f32.sqrt(Vec2.length_squared(v))
+}
+
+/// Returns None when the vector has zero length.
+pub fn Vec2.normalized(v: Vec2) -> Option<Vec2> {
+    let len = Vec2.length(v)
+    if len == 0.0 {
+        return Option.None
+    }
+    Option.Some(Vec2.scale(v, 1.0 / len))
+}
+
+pub fn Vec2.lerp(a: Vec2, b: Vec2, t: f32) -> Vec2 {
+    Vec2 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+pub fn Vec2.approx_eq(a: Vec2, b: Vec2, eps: f32) -> bool {
+    approx_eq(a.x, b.x, eps) && approx_eq(a.y, b.y, eps)
+}
+
+/// 3D vector. Right-handed world: +X right, +Y up, camera looks along -Z (ADR 0004).
+@derive(Copy, Show)
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn Vec3.one() -> Vec3 {
+    Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.scale(v: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn Vec3.negate(v: Vec3) -> Vec3 {
+    Vec3 { x: 0.0 - v.x, y: 0.0 - v.y, z: 0.0 - v.z }
+}
+
+pub fn Vec3.mul_componentwise(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.length_squared(v: Vec3) -> f32 {
+    Vec3.dot(v, v)
+}
+
+pub fn Vec3.length(v: Vec3) -> f32 {
+    std.f32.sqrt(Vec3.length_squared(v))
+}
+
+/// Returns None when the vector has zero length.
+pub fn Vec3.normalized(v: Vec3) -> Option<Vec3> {
+    let len = Vec3.length(v)
+    if len == 0.0 {
+        return Option.None
+    }
+    Option.Some(Vec3.scale(v, 1.0 / len))
+}
+
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+
+pub fn Vec3.approx_eq(a: Vec3, b: Vec3, eps: f32) -> bool {
+    approx_eq(a.x, b.x, eps) && approx_eq(a.y, b.y, eps) && approx_eq(a.z, b.z, eps)
+}
+
+/// 4D vector, used mainly for matrices and homogeneous coordinates.
+@derive(Copy, Show)
+pub struct Vec4 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+pub fn Vec4.new(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+    Vec4 { x, y, z, w }
+}
+
+pub fn Vec4.zero() -> Vec4 {
+    Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+}
+
+pub fn Vec4.add(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w }
+}
+
+pub fn Vec4.sub(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w }
+}
+
+pub fn Vec4.scale(v: Vec4, s: f32) -> Vec4 {
+    Vec4 { x: v.x * s, y: v.y * s, z: v.z * s, w: v.w * s }
+}
+
+pub fn Vec4.dot(a: Vec4, b: Vec4) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+pub fn Vec4.approx_eq(a: Vec4, b: Vec4, eps: f32) -> bool {
+    approx_eq(a.x, b.x, eps) && approx_eq(a.y, b.y, eps)
+        && approx_eq(a.z, b.z, eps) && approx_eq(a.w, b.w, eps)
+}

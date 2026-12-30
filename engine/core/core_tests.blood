@@ -1,0 +1,81 @@
+namespace core
+
+test "error codes render stable strings" {
+    assert ErrorCode.InvalidArgument.as_str() == "INVALID_ARGUMENT"
+    assert ErrorCode.InvalidHandle.as_str() == "INVALID_HANDLE"
+    assert ErrorCode.NotFound.as_str() == "NOT_FOUND"
+    assert ErrorCode.DuplicateId.as_str() == "DUPLICATE_ID"
+    assert ErrorCode.UnsupportedVersion.as_str() == "UNSUPPORTED_VERSION"
+    assert ErrorCode.MissingField.as_str() == "MISSING_FIELD"
+    assert ErrorCode.MalformedField.as_str() == "MALFORMED_FIELD"
+    assert ErrorCode.UnknownField.as_str() == "UNKNOWN_FIELD"
+    assert ErrorCode.UnknownComponent.as_str() == "UNKNOWN_COMPONENT"
+    assert ErrorCode.CycleDetected.as_str() == "CYCLE_DETECTED"
+    assert ErrorCode.InvalidParent.as_str() == "INVALID_PARENT"
+    assert ErrorCode.AssetNotFound.as_str() == "ASSET_NOT_FOUND"
+}
+
+test "error carries code, message, optional context and suggestion" {
+    let e = Error.new(ErrorCode.MalformedField, "rotation must have 4 numbers")
+    assert e.code == ErrorCode.MalformedField
+    assert e.message == "rotation must have 4 numbers"
+    assert e.context.file.is_none()
+    assert e.context.field.is_none()
+    assert e.context.entity.is_none()
+    assert e.context.component.is_none()
+    assert e.context.asset.is_none()
+    assert e.suggestion.is_none()
+
+    let e2 = e.with_file("scenes/main.json").with_field("rotation").with_suggestion("Use [x, y, z, w].")
+    assert e2.code == ErrorCode.MalformedField
+    assert e2.context.file is .Some("scenes/main.json")
+    assert e2.context.field is .Some("rotation")
+    assert e2.suggestion is .Some("Use [x, y, z, w].")
+    assert e2.context.entity.is_none()
+}
+
+test "error context helpers fill each field independently" {
+    let e = Error.new(ErrorCode.AssetNotFound, "asset not found")
+        .with_entity("Player")
+        .with_component("Sprite")
+        .with_asset("player_texture")
+    assert e.context.entity is .Some("Player")
+    assert e.context.component is .Some("Sprite")
+    assert e.context.asset is .Some("player_texture")
+    assert e.context.file.is_none()
+    assert e.context.field.is_none()
+}
+
+fn require_positive(n: i64) -> i64 fails { Error } {
+    if n <= 0 {
+        fail Error.invalid_argument("value must be positive")
+    }
+    n
+}
+
+test "fails, propagation and catch work with core Error" {
+    assert require_positive(3)? == 3
+    let caught = try {
+        require_positive(0)?
+        Error.new(ErrorCode.NotFound, "unexpected success")
+    } catch { e => e }
+    assert caught.code == ErrorCode.InvalidArgument
+    assert caught.message == "value must be positive"
+    let result = try require_positive(-1)
+    assert result.is_err()
+    if result is .Err(e) {
+        assert e.code == ErrorCode.InvalidArgument
+    }
+}
+
+test "typed handles are copyable and distinct per resource type" {
+    let a: Handle<u32> = Handle.new(7, 3)
+    let b: Handle<str> = Handle.new(7, 3)
+    let c = a
+    assert a == c
+    assert a.index() == 7
+    assert a.generation() == 3
+    assert b.index() == 7
+    assert b.generation() == 3
+    assert a != Handle<u32>.new(7, 4)
+}

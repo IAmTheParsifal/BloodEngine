@@ -1,0 +1,102 @@
+namespace ecs
+
+const EMPTY_SLOT: u32 = std.u32.MAX
+
+/// Sparse-set component storage keyed by entity slot index.
+/// Iteration (`indices`) follows dense-array order: insertion order until a removal swaps
+/// the last element into the removed slot, then continues in that deterministic order.
+pub struct SparseSet<T> {
+    sparse: Vec<u32>,
+    dense_indices: Vec<u32>,
+    dense: Vec<T>,
+}
+
+pub fn SparseSet.new<T>() -> SparseSet<T> {
+    let sparse: Vec<u32> = Vec.new()
+    let dense_indices: Vec<u32> = Vec.new()
+    let dense: Vec<T> = Vec.new()
+    SparseSet { sparse, dense_indices, dense }
+}
+
+pub fn SparseSet.len<T>(s: SparseSet<T>) -> u64 {
+    s.dense.len()
+}
+
+pub fn SparseSet.is_empty<T>(s: SparseSet<T>) -> bool {
+    s.dense.is_empty()
+}
+
+pub fn SparseSet.contains<T>(s: SparseSet<T>, index: u32) -> bool {
+    let i = index.to_u64()
+    i < s.sparse.len() && s.sparse[i] != EMPTY_SLOT
+}
+
+/// Adds a component. Fails if one is already present at `index` (callers validate liveness).
+pub fn SparseSet.add<T>(mut s: SparseSet<T>, index: u32, move value: T) -> () fails { core.Error } {
+    if SparseSet.contains(s, index) {
+        fail core.Error.invalid_argument("component already present on entity")
+    }
+    let i = index.to_u64()
+    let need = i + 1
+    if need > s.sparse.len() {
+        s.sparse.reserve(need - s.sparse.len())
+        while s.sparse.len() < need {
+            s.sparse.push(EMPTY_SLOT)
+        }
+    }
+    let dense_index = s.dense.len()
+    s.sparse[i] = dense_index.to_u32()
+    s.dense_indices.push(index)
+    s.dense.push(move value)
+}
+
+/// Removes and returns the component for `index`, if present.
+pub fn SparseSet.remove<T>(mut s: SparseSet<T>, index: u32) -> Option<T> {
+    if !SparseSet.contains(s, index) {
+        return Option.None
+    }
+    let i = index.to_u64()
+    let dense_index = s.sparse[i].to_u64()
+    let last = s.dense.len() - 1
+    // The last dense entry moves into `dense_index` when it is swap-removed.
+    let last_index = s.dense_indices[last]
+    let removed = std.Vec.swap_remove(mut s.dense, dense_index) catch { std.NotFound { .. } => return Option.None }
+    let dropped = std.Vec.swap_remove(mut s.dense_indices, dense_index) catch { std.NotFound { .. } => return Option.None }
+    if dropped != index {
+        return Option.None
+    }
+    s.sparse[i] = EMPTY_SLOT
+    if dense_index != last {
+        s.sparse[last_index.to_u64()] = dense_index.to_u32()
+    }
+    Option.Some(removed)
+}
+
+/// Copies out the component for `index`, if present. Requires `T` to be `Copy`.
+pub fn SparseSet.get_copy<T: std.Copy>(s: SparseSet<T>, index: u32) -> Option<T> {
+    if !SparseSet.contains(s, index) {
+        return Option.None
+    }
+    let dense_index = s.sparse[index.to_u64()].to_u64()
+    Option.Some(s.dense[dense_index])
+}
+
+/// Clones the component for `index`, if present.
+pub fn SparseSet.get_cloned<T: std.Clone>(s: SparseSet<T>, index: u32) -> Option<T> {
+    if !SparseSet.contains(s, index) {
+        return Option.None
+    }
+    let dense_index = s.sparse[index.to_u64()].to_u64()
+    s.dense.get_cloned(dense_index)
+}
+
+/// Returns entity slot indices in dense order (deterministic, documented in the type doc).
+pub fn SparseSet.indices<T>(s: SparseSet<T>) -> Vec<u32> {
+    s.dense_indices.clone()
+}
+
+pub fn SparseSet.clear<T>(mut s: SparseSet<T>) {
+    s.sparse.clear()
+    s.dense_indices.clear()
+    s.dense.clear()
+}

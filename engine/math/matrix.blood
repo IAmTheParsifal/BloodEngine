@@ -1,0 +1,196 @@
+namespace math
+
+/// 3x3 matrix stored column-major: `cols[c]` is column c. `v' = M * v`.
+@derive(Copy, Show)
+pub struct Mat3 {
+    pub cols: [Vec3; 3],
+}
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 {
+        cols: [
+            Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+            Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        ],
+    }
+}
+
+pub fn Mat3.from_cols(c0: Vec3, c1: Vec3, c2: Vec3) -> Mat3 {
+    Mat3 { cols: [c0, c1, c2] }
+}
+
+pub fn Mat3.mul_vec3(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3.add(
+        Vec3.add(Vec3.scale(m.cols[0], v.x), Vec3.scale(m.cols[1], v.y)),
+        Vec3.scale(m.cols[2], v.z),
+    )
+}
+
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        cols: [
+            Mat3.mul_vec3(a, b.cols[0]),
+            Mat3.mul_vec3(a, b.cols[1]),
+            Mat3.mul_vec3(a, b.cols[2]),
+        ],
+    }
+}
+
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3 {
+        cols: [
+            Vec3 { x: m.cols[0].x, y: m.cols[1].x, z: m.cols[2].x },
+            Vec3 { x: m.cols[0].y, y: m.cols[1].y, z: m.cols[2].y },
+            Vec3 { x: m.cols[0].z, y: m.cols[1].z, z: m.cols[2].z },
+        ],
+    }
+}
+
+/// 4x4 matrix stored column-major: `cols[c]` is column c. `v' = M * v`.
+/// Transforms compose as `world = parent_world.mul(local)` (ADR 0004).
+@derive(Copy, Show)
+pub struct Mat4 {
+    pub cols: [Vec4; 4],
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        cols: [
+            Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+            Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        ],
+    }
+}
+
+pub fn Mat4.from_cols(c0: Vec4, c1: Vec4, c2: Vec4, c3: Vec4) -> Mat4 {
+    Mat4 { cols: [c0, c1, c2, c3] }
+}
+
+pub fn Mat4.mul_vec4(m: Mat4, v: Vec4) -> Vec4 {
+    Vec4.add(
+        Vec4.add(Vec4.scale(m.cols[0], v.x), Vec4.scale(m.cols[1], v.y)),
+        Vec4.add(Vec4.scale(m.cols[2], v.z), Vec4.scale(m.cols[3], v.w)),
+    )
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4 {
+        cols: [
+            Mat4.mul_vec4(a, b.cols[0]),
+            Mat4.mul_vec4(a, b.cols[1]),
+            Mat4.mul_vec4(a, b.cols[2]),
+            Mat4.mul_vec4(a, b.cols[3]),
+        ],
+    }
+}
+
+pub fn Mat4.translation(t: Vec3) -> Mat4 {
+    Mat4 {
+        cols: [
+            Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+            Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+            Vec4 { x: t.x, y: t.y, z: t.z, w: 1.0 },
+        ],
+    }
+}
+
+pub fn Mat4.scaling(s: Vec3) -> Mat4 {
+    Mat4 {
+        cols: [
+            Vec4 { x: s.x, y: 0.0, z: 0.0, w: 0.0 },
+            Vec4 { x: 0.0, y: s.y, z: 0.0, w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0, z: s.z, w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        ],
+    }
+}
+
+/// Right-handed rotation around +X: +Y rotates toward +Z.
+pub fn Mat4.rotation_x(radians: f32) -> Mat4 {
+    let c = std.f32.cos(radians)
+    let s = std.f32.sin(radians)
+    Mat4 {
+        cols: [
+            Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+            Vec4 { x: 0.0, y: c, z: s, w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0 - s, z: c, w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        ],
+    }
+}
+
+/// Right-handed rotation around +Y: +Z rotates toward +X.
+pub fn Mat4.rotation_y(radians: f32) -> Mat4 {
+    let c = std.f32.cos(radians)
+    let s = std.f32.sin(radians)
+    Mat4 {
+        cols: [
+            Vec4 { x: c, y: 0.0, z: 0.0 - s, w: 0.0 },
+            Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+            Vec4 { x: s, y: 0.0, z: c, w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        ],
+    }
+}
+
+/// Right-handed rotation around +Z: +X rotates toward +Y.
+pub fn Mat4.rotation_z(radians: f32) -> Mat4 {
+    let c = std.f32.cos(radians)
+    let s = std.f32.sin(radians)
+    Mat4 {
+        cols: [
+            Vec4 { x: c, y: s, z: 0.0, w: 0.0 },
+            Vec4 { x: 0.0 - s, y: c, z: 0.0, w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        ],
+    }
+}
+
+/// Rotation matrix for a unit quaternion.
+pub fn Mat4.from_quat(q: Quat) -> Mat4 {
+    let xx = q.x * q.x
+    let yy = q.y * q.y
+    let zz = q.z * q.z
+    let xy = q.x * q.y
+    let xz = q.x * q.z
+    let yz = q.y * q.z
+    let wx = q.w * q.x
+    let wy = q.w * q.y
+    let wz = q.w * q.z
+    Mat4 {
+        cols: [
+            Vec4 { x: 1.0 - 2.0 * (yy + zz), y: 2.0 * (xy + wz), z: 2.0 * (xz - wy), w: 0.0 },
+            Vec4 { x: 2.0 * (xy - wz), y: 1.0 - 2.0 * (xx + zz), z: 2.0 * (yz + wx), w: 0.0 },
+            Vec4 { x: 2.0 * (xz + wy), y: 2.0 * (yz - wx), z: 1.0 - 2.0 * (xx + yy), w: 0.0 },
+            Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        ],
+    }
+}
+
+/// Transforms a point (implicit w = 1) by an affine matrix.
+pub fn Mat4.transform_point(m: Mat4, p: Vec3) -> Vec3 {
+    let r = Mat4.mul_vec4(m, Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0 })
+    Vec3 { x: r.x, y: r.y, z: r.z }
+}
+
+/// Transforms a direction (implicit w = 0), ignoring translation.
+pub fn Mat4.transform_direction(m: Mat4, d: Vec3) -> Vec3 {
+    let r = Mat4.mul_vec4(m, Vec4 { x: d.x, y: d.y, z: d.z, w: 0.0 })
+    Vec3 { x: r.x, y: r.y, z: r.z }
+}
+
+pub fn Mat4.transpose(m: Mat4) -> Mat4 {
+    Mat4 {
+        cols: [
+            Vec4 { x: m.cols[0].x, y: m.cols[1].x, z: m.cols[2].x, w: m.cols[3].x },
+            Vec4 { x: m.cols[0].y, y: m.cols[1].y, z: m.cols[2].y, w: m.cols[3].y },
+            Vec4 { x: m.cols[0].z, y: m.cols[1].z, z: m.cols[2].z, w: m.cols[3].z },
+            Vec4 { x: m.cols[0].w, y: m.cols[1].w, z: m.cols[2].w, w: m.cols[3].w },
+        ],
+    }
+}

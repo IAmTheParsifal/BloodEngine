@@ -1,0 +1,21 @@
+namespace core
+
+/// Typed resource handle made of an index and a generation.
+/// A handle is only valid while the slot exists, is alive, and keeps the same generation.
+@derive(Copy, Eq, Hash, Show)
+pub struct Handle<T> {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn Handle.new<T>(index: u32, generation: u32) -> Handle<T> {
+    Handle { index, generation }
+}
+
+pub fn Handle.index<T>(h: Handle<T>) -> u32 {
+    h.index
+}
+
+pub fn Handle.generation<T>(h: Handle<T>) -> u32 {
+    h.generation
+}
