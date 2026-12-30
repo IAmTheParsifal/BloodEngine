@@ -1,0 +1,29 @@
+namespace platform
+
+// Actionable platform error constructors using the approved core.ErrorCode variants.
+// The future SDL3 backend (BE-004/BE-005) must use these so codes and messages stay consistent.
+
+/// PLATFORM_INIT_FAILED; `detail` is the underlying platform/SDL error text.
+pub fn init_failed_error(detail: str) -> core.Error {
+    core.Error.new(core.ErrorCode.PlatformInitFailed, "platform initialization failed: ${detail}")
+        .with_suggestion("Check that the platform video/event subsystem is available before creating a Platform.")
+}
+
+/// PLATFORM_ALREADY_INITIALIZED; at most one live Platform per process (documented singleton).
+pub fn already_initialized_error() -> core.Error {
+    core.Error.new(core.ErrorCode.PlatformAlreadyInitialized, "a Platform instance is already live in this process")
+        .with_suggestion("Shut down the existing Platform before initializing another one.")
+}
+
+/// WINDOW_CREATE_FAILED; `detail` is the underlying platform/SDL error text.
+pub fn window_create_failed_error(detail: str) -> core.Error {
+    core.Error.new(core.ErrorCode.WindowCreateFailed, "window creation failed: ${detail}")
+        .with_suggestion("Check the window description and that the Platform is initialized and able to create windows.")
+}
+
+/// INVALID_HANDLE for stale/unknown/destroyed window handles; field context "window".
+pub fn invalid_handle_error(detail: str) -> core.Error {
+    core.Error.new(core.ErrorCode.InvalidHandle, detail)
+        .with_field("window")
+        .with_suggestion("Use a WindowHandle returned by create while the window is alive; destroyed handles are invalid.")
+}

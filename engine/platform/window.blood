@@ -1,0 +1,77 @@
+namespace platform
+
+/// Window creation parameters. `width`/`height` are the logical window size in pixels and
+/// must be greater than 0; with `high_dpi` the drawable pixel size may differ from logical size.
+@derive(Eq, Show)
+pub struct WindowDesc {
+    pub title: str
+    pub width: u32
+    pub height: u32
+    pub resizable: bool = true
+    pub high_dpi: bool = true
+}
+
+/// Validates a window description. Zero logical size fails with INVALID_ARGUMENT and
+/// field context "width" or "height" (width is checked first).
+pub fn WindowDesc.validate(d: WindowDesc) -> () fails { core.Error } {
+    if d.width == 0 {
+        fail core.Error.new(core.ErrorCode.InvalidArgument, "window width must be greater than 0")
+            .with_field("width")
+            .with_suggestion("Provide a logical width of at least 1 pixel.")
+    }
+    if d.height == 0 {
+        fail core.Error.new(core.ErrorCode.InvalidArgument, "window height must be greater than 0")
+            .with_field("height")
+            .with_suggestion("Provide a logical height of at least 1 pixel.")
+    }
+}
+
+/// Window size metrics. `logical_*` are logical pixels for UI/input mapping; `pixel_*`
+/// are drawable pixels for swapchain/viewport sizing. Invariant: pixel_width == 0 ||
+/// pixel_height == 0 means the window is minimized (zero drawable extents). Logical size
+/// is always greater than 0 for a live window.
+@derive(Copy, Eq, Show)
+pub struct WindowMetrics {
+    pub logical_width: u32
+    pub logical_height: u32
+    pub pixel_width: u32
+    pub pixel_height: u32
+}
+
+/// Validating constructor: logical width/height must be greater than 0; pixel
+/// dimensions may be zero (minimized).
+pub fn WindowMetrics.new(
+    logical_width: u32,
+    logical_height: u32,
+    pixel_width: u32,
+    pixel_height: u32,
+) -> WindowMetrics fails { core.Error } {
+    let metrics = WindowMetrics {
+        logical_width,
+        logical_height,
+        pixel_width,
+        pixel_height,
+    }
+    WindowMetrics.validate(metrics)?
+    metrics
+}
+
+/// Validates metrics. Zero logical width/height fails with INVALID_ARGUMENT and field
+/// context "logical_width" / "logical_height".
+pub fn WindowMetrics.validate(m: WindowMetrics) -> () fails { core.Error } {
+    if m.logical_width == 0 {
+        fail core.Error.new(core.ErrorCode.InvalidArgument, "window logical width must be greater than 0")
+            .with_field("logical_width")
+            .with_suggestion("Query window metrics again; a live window always has a positive logical width.")
+    }
+    if m.logical_height == 0 {
+        fail core.Error.new(core.ErrorCode.InvalidArgument, "window logical height must be greater than 0")
+            .with_field("logical_height")
+            .with_suggestion("Query window metrics again; a live window always has a positive logical height.")
+    }
+}
+
+/// True when either drawable pixel dimension is 0 (minimized window).
+pub fn WindowMetrics.is_minimized(m: WindowMetrics) -> bool {
+    m.pixel_width == 0 || m.pixel_height == 0
+}

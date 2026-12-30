@@ -110,7 +110,7 @@ test "render.null frame records passes and draws" {
             f.bind_pipeline(mut d, pipe)?
             f.bind_vertex_buffer(mut d, 0, vb, 8)?
             f.draw(mut d, 3, 1)?
-            f.bind_index_buffer(mut d, ib, 4)?
+            f.bind_index_buffer(mut d, ib, 4, IndexType.U32)?
             f.draw_indexed(mut d, 6, 2)?
             f.end_pass(mut d)?
             assert !f.is_pass_open()
@@ -346,7 +346,7 @@ test "render.null frame state machine rejects invalid command order" {
 
     // stale index buffer handle: error #8
     let e_stale_ib = try {
-        f.bind_index_buffer(mut d, vb_stale, 0)?
+        f.bind_index_buffer(mut d, vb_stale, 0, IndexType.U16)?
         core.Error.new(core.ErrorCode.NotFound, "unexpected success")
     } catch { err => err }
     assert e_stale_ib.code == core.ErrorCode.InvalidHandle
@@ -358,7 +358,7 @@ test "render.null frame state machine rejects invalid command order" {
     } catch { err => err }
     assert e_pipe.code == core.ErrorCode.InvalidHandle
 
-    f.bind_index_buffer(mut d, ib, 0)?
+    f.bind_index_buffer(mut d, ib, 0, IndexType.U16)?
     // zero counts: errors #10..#13
     let e_vc = try {
         f.draw(mut d, 0, 1)?
@@ -873,6 +873,697 @@ test "render.backend trait is backend independent" {
     let st = d.backend_stats()
     assert st.frames_begun == 0
     assert st.leaked_resources == 0
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+}
+
+test "render.null buffer payload metadata and uploads" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let b = d.create_buffer(BufferDesc { size: 64, usage: BufferUsage { vertex: true } })?
+    if d.buffer_info(b) is .Some(bi) {
+        assert bi.size == 64
+        assert bi.usage.vertex
+        assert !bi.usage.index
+        assert bi.writes == 0
+        assert bi.bytes_written == 0
+    } else {
+        assert false
+    }
+    let missing: core.Handle<BufferTag> = core.Handle.new(9, 1)
+    assert d.buffer_info(missing).is_none()
+
+    d.write_buffer(b, 0, [1, 2, 3, 4])?
+    d.write_buffer(b, 8, [5, 6, 7, 8, 9, 10])?
+    d.write_buffer(b, 60, [11, 12, 13, 14])?
+    let st = d.stats()
+    assert st.buffer_writes == 3
+    assert st.buffer_write_bytes == 14
+    assert st.validation_errors == 0
+    if d.buffer_info(b) is .Some(bi2) {
+        assert bi2.size == 64
+        assert bi2.writes == 3
+        assert bi2.bytes_written == 14
+    } else {
+        assert false
+    }
+
+    let base = st.validation_errors
+    // Offset past the end: INVALID_ARGUMENT field "offset".
+    let e1 = try {
+        d.write_buffer(b, 65, [1])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e1.code == core.ErrorCode.InvalidArgument
+    assert e1.context.field is .Some("offset")
+    // Offset 60 + 5 bytes crosses the 64-byte end: field "data".
+    let e2 = try {
+        d.write_buffer(b, 60, [1, 2, 3, 4, 5])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e2.code == core.ErrorCode.InvalidArgument
+    assert e2.context.field is .Some("data")
+    // Offset == size with non-empty data: field "data".
+    let e3 = try {
+        d.write_buffer(b, 64, [1])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e3.code == core.ErrorCode.InvalidArgument
+    assert e3.context.field is .Some("data")
+    // Empty payload: field "data".
+    let e4 = try {
+        d.write_buffer(b, 0, [])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e4.code == core.ErrorCode.InvalidArgument
+    assert e4.context.field is .Some("data")
+    // Failed writes leave counters and metadata untouched.
+    assert d.stats().validation_errors == base + 4
+    assert d.stats().buffer_writes == 3
+    assert d.stats().buffer_write_bytes == 14
+    if d.buffer_info(b) is .Some(bi3) {
+        assert bi3.writes == 3
+        assert bi3.bytes_written == 14
+    } else {
+        assert false
+    }
+
+    // Writes during an active frame are rejected.
+    let s = NullRenderer.create_surface(mut d, 64, 64, SurfaceDesc {})?
+    let f = begin_or_fail(s, mut d)?
+    let e5 = try {
+        d.write_buffer(b, 0, [1])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e5.code == core.ErrorCode.InvalidState
+    f.submit(mut d)?
+    s.present(mut d)?
+    assert d.stats().buffer_writes == 3
+    assert d.stats().validation_errors == base + 5
+
+    // Stale handle after destroy: INVALID_HANDLE field "handle".
+    d.destroy_buffer(b)?
+    assert d.buffer_info(b).is_none()
+    let e6 = try {
+        d.write_buffer(b, 0, [1])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e6.code == core.ErrorCode.InvalidHandle
+    assert e6.context.field is .Some("handle")
+    // Out-of-range handle.
+    let e7 = try {
+        d.write_buffer(missing, 0, [1])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e7.code == core.ErrorCode.InvalidHandle
+
+    // Slot reuse resets metadata; the old handle stays stale.
+    let b2 = d.create_buffer(BufferDesc { size: 32, usage: BufferUsage { index: true } })?
+    assert b2.index() == b.index()
+    assert b2.generation() != b.generation()
+    if d.buffer_info(b2) is .Some(bi4) {
+        assert bi4.size == 32
+        assert bi4.usage.index
+        assert !bi4.usage.vertex
+        assert bi4.writes == 0
+        assert bi4.bytes_written == 0
+    } else {
+        assert false
+    }
+    let e8 = try {
+        d.write_buffer(b, 0, [1])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e8.code == core.ErrorCode.InvalidHandle
+
+    d.write_buffer(b2, 28, [1, 2, 3, 4])?
+    if d.buffer_info(b2) is .Some(bi5) {
+        assert bi5.size == 32
+        assert bi5.writes == 1
+        assert bi5.bytes_written == 4
+    } else {
+        assert false
+    }
+    d.destroy_buffer(b2)?
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+    assert final.validation_errors == base + 8
+    assert final.buffer_writes == 4
+    assert final.buffer_write_bytes == 18
+}
+
+test "render.null texture payload metadata and uploads" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let t = d.create_texture(TextureDesc { width: 2, height: 2, format: TextureFormat.Rgba8Unorm })?
+    if d.texture_info(t) is .Some(ti) {
+        assert ti.width == 2
+        assert ti.height == 2
+        assert ti.format == TextureFormat.Rgba8Unorm
+        assert ti.writes == 0
+        assert ti.bytes_written == 0
+    } else {
+        assert false
+    }
+    let missing: core.Handle<TextureTag> = core.Handle.new(9, 1)
+    assert d.texture_info(missing).is_none()
+
+    // 2x2 RGBA8: row stride 8, 16 bytes total.
+    d.write_texture(t, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], 8)?
+    let st = d.stats()
+    assert st.texture_writes == 1
+    assert st.texture_write_bytes == 16
+    assert st.validation_errors == 0
+
+    // Padded row stride: 12 bytes per row, 24 bytes total.
+    d.write_texture(t, [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0], 12)?
+    assert d.stats().texture_writes == 2
+    assert d.stats().texture_write_bytes == 40
+    if d.texture_info(t) is .Some(ti2) {
+        assert ti2.writes == 2
+        assert ti2.bytes_written == 40
+    } else {
+        assert false
+    }
+
+    let base = d.stats().validation_errors
+    // Zero stride.
+    let e1 = try {
+        d.write_texture(t, [1, 2, 3, 4], 0)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e1.code == core.ErrorCode.InvalidArgument
+    assert e1.context.field is .Some("bytes_per_row")
+    // Stride smaller than width * 4 (7 < 8).
+    let e2 = try {
+        d.write_texture(t, [1, 2, 3, 4], 7)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e2.code == core.ErrorCode.InvalidArgument
+    assert e2.context.field is .Some("bytes_per_row")
+    // Too short payload (8 bytes, expected 16).
+    let e3 = try {
+        d.write_texture(t, [1, 2, 3, 4, 5, 6, 7, 8], 8)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e3.code == core.ErrorCode.InvalidArgument
+    assert e3.context.field is .Some("data")
+    // Too long payload (18 bytes, expected 16).
+    let e4 = try {
+        d.write_texture(t, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18], 8)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e4.code == core.ErrorCode.InvalidArgument
+    assert e4.context.field is .Some("data")
+    // Empty payload.
+    let e5 = try {
+        d.write_texture(t, [], 8)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e5.code == core.ErrorCode.InvalidArgument
+    assert e5.context.field is .Some("data")
+    // Failed uploads leave counters and metadata untouched.
+    assert d.stats().validation_errors == base + 5
+    assert d.stats().texture_writes == 2
+    assert d.stats().texture_write_bytes == 40
+    if d.texture_info(t) is .Some(ti3) {
+        assert ti3.writes == 2
+        assert ti3.bytes_written == 40
+    } else {
+        assert false
+    }
+
+    // Uploads during an active frame are rejected.
+    let s = NullRenderer.create_surface(mut d, 64, 64, SurfaceDesc {})?
+    let f = begin_or_fail(s, mut d)?
+    let e6 = try {
+        d.write_texture(t, [1, 2, 3, 4], 4)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e6.code == core.ErrorCode.InvalidState
+    f.submit(mut d)?
+    s.present(mut d)?
+    assert d.stats().texture_writes == 2
+    assert d.stats().validation_errors == base + 6
+
+    // Stale handle after destroy.
+    d.destroy_texture(t)?
+    assert d.texture_info(t).is_none()
+    let e7 = try {
+        d.write_texture(t, [1, 2, 3, 4], 4)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e7.code == core.ErrorCode.InvalidHandle
+    assert e7.context.field is .Some("handle")
+    // Out-of-range handle.
+    let e8 = try {
+        d.write_texture(missing, [1, 2, 3, 4], 4)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e8.code == core.ErrorCode.InvalidHandle
+
+    // Slot reuse resets metadata; the old handle stays stale.
+    let t2 = d.create_texture(TextureDesc { width: 1, height: 1, format: TextureFormat.Bgra8UnormSrgb })?
+    assert t2.index() == t.index()
+    assert t2.generation() != t.generation()
+    if d.texture_info(t2) is .Some(ti4) {
+        assert ti4.width == 1
+        assert ti4.height == 1
+        assert ti4.format == TextureFormat.Bgra8UnormSrgb
+        assert ti4.writes == 0
+        assert ti4.bytes_written == 0
+    } else {
+        assert false
+    }
+    let e9 = try {
+        d.write_texture(t, [1, 2, 3, 4], 4)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e9.code == core.ErrorCode.InvalidHandle
+
+    d.write_texture(t2, [9, 8, 7, 6], 4)?
+    if d.texture_info(t2) is .Some(ti5) {
+        assert ti5.width == 1
+        assert ti5.writes == 1
+        assert ti5.bytes_written == 4
+    } else {
+        assert false
+    }
+    d.destroy_texture(t2)?
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+    assert final.validation_errors == base + 9
+    assert final.texture_writes == 3
+    assert final.texture_write_bytes == 44
+}
+
+test "render.null frame records uniform pushes texture bindings and index type" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let s = NullRenderer.create_surface(mut d, 320, 240, SurfaceDesc {})?
+    let vb = make_vertex_buffer(mut d)?
+    let ib = make_index_buffer(mut d)?
+    let vs = make_vertex_shader(mut d)?
+    let fs = make_fragment_shader(mut d)?
+    let pipe = make_pipeline(mut d, vs, fs)?
+    let t = d.create_texture(TextureDesc { width: 2, height: 2, format: TextureFormat.Rgba8Unorm })?
+    let smp = d.create_sampler(SamplerDesc {})?
+    let smp2 = d.create_sampler(SamplerDesc { min_filter: Filter.Nearest, mag_filter: Filter.Nearest })?
+
+    let f = begin_or_fail(s, mut d)?
+    // Pass 1: two uniform pushes, two texture bindings, one U16 indexed draw.
+    f.begin_pass(mut d, RenderPassDesc { clear_color: Option.Some(Color.rgba(0.0, 0.0, 0.0, 1.0)), viewport: full_viewport(f) })?
+    f.push_uniform_data(mut d, ShaderStage.Vertex, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])?
+    f.push_uniform_data(mut d, ShaderStage.Fragment, 1, [10, 20, 30, 40])?
+    f.bind_texture(mut d, ShaderStage.Fragment, 0, t, smp)?
+    f.bind_pipeline(mut d, pipe)?
+    f.bind_vertex_buffer(mut d, 0, vb, 0)?
+    f.bind_index_buffer(mut d, ib, 0, IndexType.U16)?
+    f.draw_indexed(mut d, 6, 1)?
+    // A later binding does not change the already recorded draw snapshot.
+    f.bind_texture(mut d, ShaderStage.Fragment, 2, t, smp2)?
+    f.end_pass(mut d)?
+    assert !f.is_pass_open()
+
+    // Pass 2: one uniform push, one U32 indexed draw with no texture bound in this pass.
+    f.begin_pass(mut d, RenderPassDesc { viewport: full_viewport(f) })?
+    f.push_uniform_data(mut d, ShaderStage.Vertex, 0, [7, 7, 7, 7])?
+    f.bind_pipeline(mut d, pipe)?
+    f.bind_vertex_buffer(mut d, 0, vb, 0)?
+    f.bind_index_buffer(mut d, ib, 4, IndexType.U32)?
+    f.draw_indexed(mut d, 3, 1)?
+    f.end_pass(mut d)?
+    f.submit(mut d)?
+    s.present(mut d)?
+
+    let st = d.stats()
+    assert st.frames_submitted == 1
+    assert st.passes == 2
+    assert st.draws == 2
+    assert st.indices == 9
+    assert st.vertices == 0
+    assert st.uniform_pushes == 3
+    assert st.uniform_push_bytes == 24
+    assert st.texture_binds == 2
+    assert st.validation_errors == 0
+
+    assert d.frame_count() == 1
+    assert d.frame_pass_count(0) == 2
+    assert d.frame_uniform_count(0) == 3
+    assert d.frame_texture_binding_count(0) == 2
+    assert d.frame_uniform_count(99) == 0
+    assert d.frame_texture_binding_count(99) == 0
+    assert d.frame_uniform(0, 99).is_none()
+    assert d.frame_uniform_data(0, 99).is_none()
+    assert d.frame_texture_binding(0, 99).is_none()
+
+    // Pass ranges.
+    let p0 = d.frame_pass(0, 0)
+    if p0 is .Some(p) {
+        assert p.first_draw == 0
+        assert p.draw_count == 1
+        assert p.first_uniform == 0
+        assert p.uniform_count == 2
+        assert p.first_texture == 0
+        assert p.texture_count == 2
+    } else {
+        assert false
+    }
+    let p1 = d.frame_pass(0, 1)
+    if p1 is .Some(p) {
+        assert p.first_draw == 1
+        assert p.draw_count == 1
+        assert p.first_uniform == 2
+        assert p.uniform_count == 1
+        assert p.first_texture == 2
+        assert p.texture_count == 0
+    } else {
+        assert false
+    }
+
+    // Uniform push records and payload bytes.
+    let u0 = d.frame_uniform(0, 0)
+    if u0 is .Some(u) {
+        assert u.stage == ShaderStage.Vertex
+        assert u.slot == 0
+        assert u.offset == 0
+        assert u.size == 16
+    } else {
+        assert false
+    }
+    let u1 = d.frame_uniform(0, 1)
+    if u1 is .Some(u) {
+        assert u.stage == ShaderStage.Fragment
+        assert u.slot == 1
+        assert u.offset == 16
+        assert u.size == 4
+    } else {
+        assert false
+    }
+    let u2 = d.frame_uniform(0, 2)
+    if u2 is .Some(u) {
+        assert u.stage == ShaderStage.Vertex
+        assert u.slot == 0
+        assert u.offset == 20
+        assert u.size == 4
+    } else {
+        assert false
+    }
+    let bytes0 = d.frame_uniform_data(0, 0)
+    if bytes0 is .Some(data) {
+        assert data.len() == 16
+        assert data[0] == 1
+        assert data[7] == 8
+        assert data[15] == 16
+    } else {
+        assert false
+    }
+    let bytes1 = d.frame_uniform_data(0, 1)
+    if bytes1 is .Some(data) {
+        assert data.len() == 4
+        assert data[0] == 10
+        assert data[1] == 20
+        assert data[2] == 30
+        assert data[3] == 40
+    } else {
+        assert false
+    }
+    let bytes2 = d.frame_uniform_data(0, 2)
+    if bytes2 is .Some(data) {
+        assert data.len() == 4
+        assert data[0] == 7
+        assert data[3] == 7
+    } else {
+        assert false
+    }
+
+    // Texture binding records.
+    let b0 = d.frame_texture_binding(0, 0)
+    if b0 is .Some(b) {
+        assert b.stage == ShaderStage.Fragment
+        assert b.slot == 0
+        assert b.texture == t
+        assert b.sampler == smp
+    } else {
+        assert false
+    }
+    let b1 = d.frame_texture_binding(0, 1)
+    if b1 is .Some(b) {
+        assert b.stage == ShaderStage.Fragment
+        assert b.slot == 2
+        assert b.texture == t
+        assert b.sampler == smp2
+    } else {
+        assert false
+    }
+
+    // Draw records: index type and bound texture/sampler snapshot.
+    let dr0 = d.frame_draw(0, 0)
+    if dr0 is .Some(r) {
+        assert r.pipeline == pipe
+        assert r.indexed
+        assert r.index_count == 6
+        assert r.index_offset == 0
+        match r.index_type {
+            Option.Some(it) => assert it == IndexType.U16,
+            Option.None => assert false,
+        }
+        if r.texture is .Some(tx) {
+            assert tx == t
+        } else {
+            assert false
+        }
+        if r.sampler is .Some(sx) {
+            assert sx == smp
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let dr1 = d.frame_draw(0, 1)
+    if dr1 is .Some(r) {
+        assert r.pipeline == pipe
+        assert r.indexed
+        assert r.index_count == 3
+        assert r.index_offset == 4
+        match r.index_type {
+            Option.Some(it) => assert it == IndexType.U32,
+            Option.None => assert false,
+        }
+        assert r.texture.is_none()
+        assert r.sampler.is_none()
+    } else {
+        assert false
+    }
+
+    d.destroy_texture(t)?
+    d.destroy_sampler(smp)?
+    d.destroy_sampler(smp2)?
+    d.destroy_buffer(vb)?
+    d.destroy_buffer(ib)?
+    d.destroy_pipeline(pipe)?
+    d.destroy_shader(vs)?
+    d.destroy_shader(fs)?
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+}
+
+test "render.null uniform push and texture binding validation" {
+    let d = NullRenderer.create_device(DeviceDesc {})
+    let s = NullRenderer.create_surface(mut d, 64, 64, SurfaceDesc {})?
+    let t = d.create_texture(TextureDesc { width: 2, height: 2, format: TextureFormat.Rgba8Unorm })?
+    let smp = d.create_sampler(SamplerDesc {})?
+    let t_stale = d.create_texture(TextureDesc { width: 1, height: 1, format: TextureFormat.Rgba8Unorm })?
+    let smp_stale = d.create_sampler(SamplerDesc {})?
+    d.destroy_texture(t_stale)?
+    d.destroy_sampler(smp_stale)?
+    let bogus_tex: core.Handle<TextureTag> = core.Handle.new(99, 1)
+    let bogus_smp: core.Handle<SamplerTag> = core.Handle.new(99, 1)
+
+    let f = begin_or_fail(s, mut d)?
+    let base = d.stats().validation_errors
+
+    // Outside an open pass: INVALID_STATE.
+    let e1 = try {
+        f.push_uniform_data(mut d, ShaderStage.Vertex, 0, [1, 2, 3, 4])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e1.code == core.ErrorCode.InvalidState
+    let e2 = try {
+        f.bind_texture(mut d, ShaderStage.Fragment, 0, t, smp)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e2.code == core.ErrorCode.InvalidState
+    assert d.stats().validation_errors == base + 2
+
+    f.begin_pass(mut d, RenderPassDesc { viewport: full_viewport(f) })?
+
+    // Empty uniform data: INVALID_ARGUMENT field "data".
+    let e3 = try {
+        f.push_uniform_data(mut d, ShaderStage.Vertex, 0, [])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e3.code == core.ErrorCode.InvalidArgument
+    assert e3.context.field is .Some("data")
+    // Over-limit uniform data (129 > MAX_PUSH_UNIFORM_BYTES = 128): field "data".
+    let e4 = try {
+        f.push_uniform_data(mut d, ShaderStage.Vertex, 0, [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0,
+        ])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e4.code == core.ErrorCode.InvalidArgument
+    assert e4.context.field is .Some("data")
+    // Uniform slot out of range (MAX_UNIFORM_SLOTS = 4): field "slot".
+    let e5 = try {
+        f.push_uniform_data(mut d, ShaderStage.Fragment, 4, [1, 2, 3, 4])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e5.code == core.ErrorCode.InvalidArgument
+    assert e5.context.field is .Some("slot")
+
+    // Boundary successes: last valid slot (3) and max size (128 bytes).
+    f.push_uniform_data(mut d, ShaderStage.Fragment, 3, [1, 2, 3, 4])?
+    f.push_uniform_data(mut d, ShaderStage.Vertex, 0, [
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    ])?
+
+    // Texture binding slot out of range (MAX_TEXTURE_SLOTS = 8): field "slot".
+    let e6 = try {
+        f.bind_texture(mut d, ShaderStage.Fragment, 8, t, smp)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e6.code == core.ErrorCode.InvalidArgument
+    assert e6.context.field is .Some("slot")
+    // Stale texture handle.
+    let e7 = try {
+        f.bind_texture(mut d, ShaderStage.Fragment, 0, t_stale, smp)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e7.code == core.ErrorCode.InvalidHandle
+    assert e7.context.field is .Some("handle")
+    // Stale sampler handle.
+    let e8 = try {
+        f.bind_texture(mut d, ShaderStage.Fragment, 0, t, smp_stale)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e8.code == core.ErrorCode.InvalidHandle
+    assert e8.context.field is .Some("handle")
+    // Out-of-range texture handle.
+    let e9 = try {
+        f.bind_texture(mut d, ShaderStage.Fragment, 0, bogus_tex, smp)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e9.code == core.ErrorCode.InvalidHandle
+    assert e9.context.field is .Some("handle")
+    // Out-of-range sampler handle.
+    let e10 = try {
+        f.bind_texture(mut d, ShaderStage.Fragment, 0, t, bogus_smp)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e10.code == core.ErrorCode.InvalidHandle
+    assert e10.context.field is .Some("handle")
+
+    // Boundary success: last valid texture slot (7).
+    f.bind_texture(mut d, ShaderStage.Vertex, 7, t, smp)?
+
+    // Failed calls recorded nothing: only the 2 valid pushes and 1 valid binding remain.
+    assert d.stats().validation_errors == base + 10
+    assert d.stats().uniform_pushes == 0
+    assert d.stats().texture_binds == 0
+
+    f.end_pass(mut d)?
+    f.submit(mut d)?
+    s.present(mut d)?
+
+    let st = d.stats()
+    assert st.uniform_pushes == 2
+    assert st.uniform_push_bytes == 132
+    assert st.texture_binds == 1
+    assert st.validation_errors == base + 10
+    assert d.frame_count() == 1
+    assert d.frame_uniform_count(0) == 2
+    assert d.frame_texture_binding_count(0) == 1
+    let u0 = d.frame_uniform(0, 0)
+    if u0 is .Some(u) {
+        assert u.stage == ShaderStage.Fragment
+        assert u.slot == 3
+        assert u.offset == 0
+        assert u.size == 4
+    } else {
+        assert false
+    }
+    let u1 = d.frame_uniform(0, 1)
+    if u1 is .Some(u) {
+        assert u.stage == ShaderStage.Vertex
+        assert u.slot == 0
+        assert u.offset == 4
+        assert u.size == 128
+    } else {
+        assert false
+    }
+    let big = d.frame_uniform_data(0, 1)
+    if big is .Some(data) {
+        assert data.len() == 128
+        assert data[0] == 5
+        assert data[127] == 5
+    } else {
+        assert false
+    }
+    let bind0 = d.frame_texture_binding(0, 0)
+    if bind0 is .Some(b) {
+        assert b.stage == ShaderStage.Vertex
+        assert b.slot == 7
+        assert b.texture == t
+        assert b.sampler == smp
+    } else {
+        assert false
+    }
+
+    // A frame aborted by a failed submit drops its pending pushes/bindings from counters.
+    let f2 = begin_or_fail(s, mut d)?
+    f2.begin_pass(mut d, RenderPassDesc { viewport: full_viewport(f2) })?
+    f2.push_uniform_data(mut d, ShaderStage.Vertex, 0, [1, 2, 3, 4])?
+    f2.bind_texture(mut d, ShaderStage.Fragment, 0, t, smp)?
+    let e11 = try {
+        f2.submit(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e11.code == core.ErrorCode.InvalidState
+    let st2 = d.stats()
+    assert st2.uniform_pushes == 2
+    assert st2.uniform_push_bytes == 132
+    assert st2.texture_binds == 1
+    assert st2.validation_errors == base + 11
+    assert d.frame_count() == 1
+
+    // The device remains usable; a clean frame records empty lists.
+    let f3 = begin_or_fail(s, mut d)?
+    f3.submit(mut d)?
+    s.present(mut d)?
+    assert d.frame_count() == 2
+    assert d.frame_uniform_count(1) == 0
+    assert d.frame_texture_binding_count(1) == 0
+
+    d.destroy_texture(t)?
+    d.destroy_sampler(smp)?
+    s.detach(mut d)?
     let final = d.destroy()
     assert final.leaked_resources == 0
 }

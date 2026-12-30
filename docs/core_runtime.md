@@ -1,9 +1,11 @@
-# Core runtime primitives: time, fixed-step scheduling and lifecycle
+# Core runtime primitives: time, fixed-step scheduling, lifecycle, logging and configuration
 
-`engine/core` provides three deterministic, dependency-free primitives for the headless
-runtime (`BE-011`, `BE-012`, `BE-013`): `Duration`/`Clock`, `FixedStep`, and `Lifecycle`.
-None of them read a wall clock, touch the OS/GPU, or keep global state; callers inject
-time samples and supply their own steps. All errors are `core.Error` values with a stable
+`engine/core` provides deterministic, dependency-free primitives for the headless runtime
+(`BE-011`, `BE-012`, `BE-013`, `BE-015`, `BE-016`): `Duration`/`Clock`, `FixedStep`,
+`Lifecycle`, structured logging (`LogLevel`/`LogRecord`/`LogSink`/`Logger`) and
+`EngineConfig`. None of them read a wall clock, touch the OS/GPU, write to stdout/stderr or
+keep global state; callers inject time samples, supply their own lifecycle steps and own
+their logger/configuration values. All errors are `core.Error` values with a stable
 `ErrorCode` (see `engine/core/lib.blood`).
 
 ## Time units (`time.blood`)
@@ -122,9 +124,68 @@ in acquisition order and shutdown uses the same indices in reverse order. Static
 dispatch means no stored capturing closures or dynamic dispatch are needed in Blood
 0.0.27.
 
+## Logging (`log.blood`)
+
+Pure, in-memory structured logging; there is no global logger and no terminal/file I/O.
+
+- `LogLevel`: `Trace < Debug < Info < Warn < Error`; `rank()` returns 0..4, `at_least(min)`
+  compares severity, `as_str()` returns `TRACE`/`DEBUG`/`INFO`/`WARN`/`ERROR`, and
+  `parse(text)` accepts those names case-insensitively (returns `None` for unknown text).
+- `LogRecord`: `{ level, category, message, sequence }`; `LogRecord.new(...)` constructs one.
+  `sequence` is a monotonic 1-based number assigned by `Logger` when a record is accepted.
+- `LogSink`: in-memory, unbounded keep-all sink (no dropping; filtering happens in
+  `Logger`). `LogSink.new()`, `push(record)`, `len()`, `records()` (read-only view in
+  insertion order), `record(index) -> Option<LogRecord>`, `count_at_level(level)`, `clear()`.
+- `Logger`: owns a `LogSink`, a minimum level and optional category allow/deny lists.
+  - `Logger.new(min_level)`, `min_level()`, `set_min_level(level)` (affects later calls only).
+  - `allow_category(category)`, `deny_category(category)` (duplicates ignored).
+  - `log(level, category, message) -> Option<u64>` and convenience `trace`/`debug`/`info`/
+    `warn`/`error(category, message)` returning the assigned sequence number, or `None`
+    when filtered out.
+  - Filtering rules: levels below `min_level` are dropped (uniformly for every level,
+    including `Error`: at `min_level = Warn` Info is dropped and Warn/Error kept; at
+    `min_level = Error` only Error is kept); deny-list categories are dropped (deny wins
+    over allow); a non-empty allow list restricts logging to listed categories, while an
+    empty allow list allows all categories except denied ones. Filtered calls do not consume
+    a sequence number.
+  - `len()`, `records()`, `record(index)`, `count_at_level(level)` inspect the sink.
+  - `clear()` removes all records and resets sequence numbering to 1; the minimum level
+    and category filters are preserved.
+
+Runtime/CLI adapters may later copy records from `Logger.records()` to host sinks (terminal,
+file); Core itself never performs host I/O.
+
+## Engine configuration (`config.blood`)
+
+`EngineConfig` is a pure value with documented defaults (`EngineConfig.defaults()`) and
+explicit validation (`EngineConfig.validate()`), which never clamps or mutates values.
+Invalid values fail with `INVALID_ARGUMENT`, `context.field` naming the offending field and
+an actionable `suggestion`. Fields are consumed by future subsystems (deferred):
+
+| Field | Default | Validation | Future consumer (deferred) |
+|---|---|---|---|
+| `app_name` | `"BloodEngine"` | non-whitespace, 1..=64 UTF-8 bytes | Runtime/CLI |
+| `headless` | `true` | bool (always valid) | Runtime/platform |
+| `title` | `"BloodEngine"` | non-whitespace, 1..=128 UTF-8 bytes | Platform/renderer window |
+| `window_width` | `1280` | 1..=16384 pixels (`MIN_WINDOW_DIMENSION`..`MAX_WINDOW_DIMENSION`) | Platform/renderer window |
+| `window_height` | `720` | 1..=16384 pixels | Platform/renderer window |
+| `max_frame_delta_seconds` | `0.25` | finite, > 0, <= 60 s (`DEFAULT_MAX_FRAME_DELTA_SECONDS`, `MAX_FRAME_DELTA_LIMIT_SECONDS`) | Runtime `FixedStep` |
+| `fixed_hz` | `60` | 1..=100000 Hz (`DEFAULT_FIXED_HZ`, `MAX_FIXED_HZ`) | Runtime `FixedStep` |
+| `max_catch_up` | `8` | 1..=64 (`DEFAULT_MAX_CATCH_UP`, `MAX_CONFIG_CATCH_UP`) | Runtime `FixedStep` |
+| `asset_root` | `"assets"` | non-whitespace, 1..=256 UTF-8 bytes | Assets |
+| `log_level` | `LogLevel.Info` | closed enum (always valid) | Runtime/CLI `Logger` |
+
+Validation checks fields in table order and reports the first failure. The default timing
+fields (`fixed_hz`, `max_frame_delta_seconds`, `max_catch_up`) are accepted unchanged by
+`FixedStep.new`; a valid configuration's timing tuple can be passed directly to it.
+Dimensions are unsigned (`u32`), so negative values are rejected by the type system rather
+than silently clamped.
+
 ## Out of scope
 
 - Runtime composition, frame orchestration, event ingestion, input edge semantics and
   system registration (Agent 4 / `BE-019a`, `BE-029`).
-- Host monotonic clock, sleep, SDL/platform calls, logging (BE-015) and engine
-  configuration (BE-016).
+- Host monotonic clock, sleep, SDL/platform calls, and host/terminal/file log sinks
+  (runtime/CLI adapters wrap `Logger.records()` later).
+- CLI wiring, configuration file formats/serialization (JSON config schema), and
+  renderer/input/physics/editor consumption of `EngineConfig`.

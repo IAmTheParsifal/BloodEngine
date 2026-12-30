@@ -27,6 +27,8 @@ pub struct Device {
     samplers: Table<SamplerTag>,
     shaders: Table<ShaderTag>,
     pipelines: Table<PipelineTag>,
+    buffer_meta: Vec<BufferInfo>,
+    texture_meta: Vec<TextureInfo>,
     frames_begun: u64,
     frames_submitted: u64,
     frames_presented: u64,
@@ -35,6 +37,13 @@ pub struct Device {
     draws: u64,
     vertices: u64,
     indices: u64,
+    buffer_writes: u64,
+    buffer_write_bytes: u64,
+    texture_writes: u64,
+    texture_write_bytes: u64,
+    uniform_pushes: u64,
+    uniform_push_bytes: u64,
+    texture_binds: u64,
     validation_errors: u64,
     frame_active: bool,
     frame_submitted: bool,
@@ -49,6 +58,8 @@ pub fn NullRenderer.create_device(desc: DeviceDesc) -> Device {
     let samplers: Table<SamplerTag> = Table.new()
     let shaders: Table<ShaderTag> = Table.new()
     let pipelines: Table<PipelineTag> = Table.new()
+    let buffer_meta: Vec<BufferInfo> = Vec.new()
+    let texture_meta: Vec<TextureInfo> = Vec.new()
     let recorded: Vec<FrameRecord> = Vec.new()
     Device {
         debug_name: desc.debug_name.clone(),
@@ -57,6 +68,8 @@ pub fn NullRenderer.create_device(desc: DeviceDesc) -> Device {
         samplers,
         shaders,
         pipelines,
+        buffer_meta,
+        texture_meta,
         frames_begun: 0,
         frames_submitted: 0,
         frames_presented: 0,
@@ -65,6 +78,13 @@ pub fn NullRenderer.create_device(desc: DeviceDesc) -> Device {
         draws: 0,
         vertices: 0,
         indices: 0,
+        buffer_writes: 0,
+        buffer_write_bytes: 0,
+        texture_writes: 0,
+        texture_write_bytes: 0,
+        uniform_pushes: 0,
+        uniform_push_bytes: 0,
+        texture_binds: 0,
         validation_errors: 0,
         frame_active: false,
         frame_submitted: false,
@@ -125,6 +145,13 @@ pub fn Device.stats(d: Device) -> RenderStats {
         draws: d.draws,
         vertices: d.vertices,
         indices: d.indices,
+        buffer_writes: d.buffer_writes,
+        buffer_write_bytes: d.buffer_write_bytes,
+        texture_writes: d.texture_writes,
+        texture_write_bytes: d.texture_write_bytes,
+        uniform_pushes: d.uniform_pushes,
+        uniform_push_bytes: d.uniform_push_bytes,
+        texture_binds: d.texture_binds,
         buffers: Table.counts(d.buffers),
         textures: Table.counts(d.textures),
         samplers: Table.counts(d.samplers),
@@ -204,6 +231,59 @@ pub fn Device.frame_draw(d: Device, frame: u64, draw: u32) -> Option<DrawRecord>
         return Option.None
     }
     d.recorded[frame].draw(draw)
+}
+
+pub fn Device.frame_uniform_count(d: Device, frame: u64) -> u32 {
+    if frame >= d.recorded.len() {
+        return 0
+    }
+    d.recorded[frame].uniform_count()
+}
+
+pub fn Device.frame_uniform(d: Device, frame: u64, index: u32) -> Option<UniformPushRecord> {
+    if frame >= d.recorded.len() {
+        return Option.None
+    }
+    d.recorded[frame].uniform(index)
+}
+
+pub fn Device.frame_uniform_data(d: Device, frame: u64, index: u32) -> Option<Vec<u8>> {
+    if frame >= d.recorded.len() {
+        return Option.None
+    }
+    d.recorded[frame].uniform_data(index)
+}
+
+pub fn Device.frame_texture_binding_count(d: Device, frame: u64) -> u32 {
+    if frame >= d.recorded.len() {
+        return 0
+    }
+    d.recorded[frame].binding_count()
+}
+
+pub fn Device.frame_texture_binding(d: Device, frame: u64, index: u32) -> Option<TextureBindingRecord> {
+    if frame >= d.recorded.len() {
+        return Option.None
+    }
+    d.recorded[frame].binding(index)
+}
+
+/// Stored payload metadata and upload counters for a live buffer handle; `None` for a
+/// stale, destroyed or out-of-range handle.
+pub fn Device.buffer_info(d: Device, buffer: core.Handle<BufferTag>) -> Option<BufferInfo> {
+    if !Table.is_alive(d.buffers, buffer) {
+        return Option.None
+    }
+    Option.Some(d.buffer_meta[buffer.index().to_u64()])
+}
+
+/// Stored payload metadata and upload counters for a live texture handle; `None` for a
+/// stale, destroyed or out-of-range handle.
+pub fn Device.texture_info(d: Device, texture: core.Handle<TextureTag>) -> Option<TextureInfo> {
+    if !Table.is_alive(d.textures, texture) {
+        return Option.None
+    }
+    Option.Some(d.texture_meta[texture.index().to_u64()])
 }
 
 // ---- Surface ----
@@ -317,17 +397,28 @@ pub struct Frame {
     vertex_offset: u64,
     index_buffer: Option<core.Handle<BufferTag>>,
     index_offset: u64,
+    index_type: IndexType,
+    bound_texture: Option<core.Handle<TextureTag>>,
+    bound_sampler: Option<core.Handle<SamplerTag>>,
     clear_color: Option<Color>,
     depth_test: bool,
     viewport: Viewport,
     current_first_draw: u32,
+    current_first_uniform: u32,
+    current_first_texture: u32,
     passes: Vec<PassRecord>,
     draws: Vec<DrawRecord>,
+    uniform_pushes: Vec<UniformPushRecord>,
+    uniform_payload: Vec<u8>,
+    texture_bindings: Vec<TextureBindingRecord>,
 }
 
 fn make_frame(width: u32, height: u32) -> Frame {
     let passes: Vec<PassRecord> = Vec.new()
     let draws: Vec<DrawRecord> = Vec.new()
+    let uniform_pushes: Vec<UniformPushRecord> = Vec.new()
+    let uniform_payload: Vec<u8> = Vec.new()
+    let texture_bindings: Vec<TextureBindingRecord> = Vec.new()
     Frame {
         width,
         height,
@@ -337,12 +428,20 @@ fn make_frame(width: u32, height: u32) -> Frame {
         vertex_offset: 0,
         index_buffer: Option.None,
         index_offset: 0,
+        index_type: IndexType.U32,
+        bound_texture: Option.None,
+        bound_sampler: Option.None,
         clear_color: Option.None,
         depth_test: false,
         viewport: Viewport { x: 0, y: 0, width, height },
         current_first_draw: 0,
+        current_first_uniform: 0,
+        current_first_texture: 0,
         passes,
         draws,
+        uniform_pushes,
+        uniform_payload,
+        texture_bindings,
     }
 }
 
@@ -385,10 +484,15 @@ pub fn Frame.begin_pass(mut f: Frame, mut d: Device, desc: RenderPassDesc) -> ()
     f.vertex_offset = 0
     f.index_buffer = Option.None
     f.index_offset = 0
+    f.index_type = IndexType.U32
+    f.bound_texture = Option.None
+    f.bound_sampler = Option.None
     f.clear_color = desc.clear_color
     f.depth_test = desc.depth_test
     f.viewport = desc.viewport
     f.current_first_draw = f.draws.len().to_u32()
+    f.current_first_uniform = f.uniform_pushes.len().to_u32()
+    f.current_first_texture = f.texture_bindings.len().to_u32()
     d.passes += 1
     ()
 }
@@ -400,18 +504,26 @@ pub fn Frame.end_pass(mut f: Frame, mut d: Device) -> () fails { core.Error } {
         fail core.Error.new(core.ErrorCode.InvalidState, "end_pass requires an open render pass")
     }
     let draw_count = f.draws.len().to_u32() - f.current_first_draw
+    let uniform_count = f.uniform_pushes.len().to_u32() - f.current_first_uniform
+    let texture_count = f.texture_bindings.len().to_u32() - f.current_first_texture
     let record = PassRecord {
         clear_color: f.clear_color,
         depth_test: f.depth_test,
         viewport: f.viewport,
         first_draw: f.current_first_draw,
         draw_count,
+        first_uniform: f.current_first_uniform,
+        uniform_count,
+        first_texture: f.current_first_texture,
+        texture_count,
     }
     f.passes.push(record)
     f.pass_open = false
     f.pipeline = Option.None
     f.vertex_buffer = Option.None
     f.index_buffer = Option.None
+    f.bound_texture = Option.None
+    f.bound_sampler = Option.None
     ()
 }
 
@@ -455,12 +567,13 @@ pub fn Frame.bind_vertex_buffer(
     ()
 }
 
-/// Binds a live index buffer for the open pass.
+/// Binds a live index buffer and its index element type for the open pass.
 pub fn Frame.bind_index_buffer(
     mut f: Frame,
     mut d: Device,
     buffer: core.Handle<BufferTag>,
     offset: u64,
+    index_type: IndexType,
 ) -> () fails { core.Error } {
     if !f.pass_open {
         d.validation_errors += 1
@@ -472,6 +585,78 @@ pub fn Frame.bind_index_buffer(
     }
     f.index_buffer = Option.Some(buffer)
     f.index_offset = offset
+    f.index_type = index_type
+    ()
+}
+
+/// Binds a live texture and sampler at `stage`/`slot` for the open pass. Fails
+/// INVALID_STATE outside a pass, INVALID_ARGUMENT for an out-of-range slot and
+/// INVALID_HANDLE for stale, destroyed or out-of-range handles.
+pub fn Frame.bind_texture(
+    mut f: Frame,
+    mut d: Device,
+    stage: ShaderStage,
+    slot: u32,
+    texture: core.Handle<TextureTag>,
+    sampler: core.Handle<SamplerTag>,
+) -> () fails { core.Error } {
+    if !f.pass_open {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "bind_texture requires an open render pass")
+    }
+    if slot >= MAX_TEXTURE_SLOTS {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("texture slot is out of range (max ${MAX_TEXTURE_SLOTS} slots per stage)").with_field("slot")
+    }
+    if !Table.is_alive(d.textures, texture) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.textures, texture, "texture")
+    }
+    if !Table.is_alive(d.samplers, sampler) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.samplers, sampler, "sampler")
+    }
+    let record = TextureBindingRecord { stage, slot, texture, sampler }
+    f.texture_bindings.push(record)
+    f.bound_texture = Option.Some(texture)
+    f.bound_sampler = Option.Some(sampler)
+    ()
+}
+
+/// Pushes raw push-constant bytes for `stage`/`slot` in the open pass. Fails INVALID_STATE
+/// outside a pass, INVALID_ARGUMENT for an out-of-range slot, empty data or data larger
+/// than `MAX_PUSH_UNIFORM_BYTES`.
+pub fn Frame.push_uniform_data(
+    mut f: Frame,
+    mut d: Device,
+    stage: ShaderStage,
+    slot: u32,
+    data: [u8],
+) -> () fails { core.Error } {
+    if !f.pass_open {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "push_uniform_data requires an open render pass")
+    }
+    if slot >= MAX_UNIFORM_SLOTS {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("uniform slot is out of range (max ${MAX_UNIFORM_SLOTS} slots per stage)").with_field("slot")
+    }
+    if data.len() == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("uniform push data must be non-empty").with_field("data")
+    }
+    if data.len() > MAX_PUSH_UNIFORM_BYTES.to_u64() {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("uniform push data exceeds ${MAX_PUSH_UNIFORM_BYTES} bytes").with_field("data")
+    }
+    let offset = f.uniform_payload.len().to_u32()
+    let size = data.len().to_u32()
+    let record = UniformPushRecord { stage, slot, offset, size }
+    f.uniform_pushes.push(record)
+    let n = data.len()
+    for i in 0..n {
+        f.uniform_payload.push(data[i])
+    }
     ()
 }
 
@@ -510,6 +695,9 @@ pub fn Frame.draw(mut f: Frame, mut d: Device, vertex_count: u32, instance_count
         vertex_offset: f.vertex_offset,
         index_buffer: Option.None,
         index_offset: 0,
+        index_type: Option.None,
+        texture: f.bound_texture,
+        sampler: f.bound_sampler,
         indexed: false,
         vertex_count,
         index_count: 0,
@@ -560,6 +748,9 @@ pub fn Frame.draw_indexed(mut f: Frame, mut d: Device, index_count: u32, instanc
         vertex_offset: f.vertex_offset,
         index_buffer: Option.Some(index_buffer),
         index_offset: f.index_offset,
+        index_type: Option.Some(f.index_type),
+        texture: f.bound_texture,
+        sampler: f.bound_sampler,
         indexed: true,
         vertex_count: 0,
         index_count,
@@ -569,9 +760,10 @@ pub fn Frame.draw_indexed(mut f: Frame, mut d: Device, index_count: u32, instanc
     ()
 }
 
-/// Consumes the frame and submits its recorded passes/draws. Fails INVALID_STATE when no
-/// frame is active or a pass is still open; a failed submit aborts the frame so the
-/// device can begin a fresh one.
+/// Consumes the frame and submits its recorded passes/draws/uniform pushes/texture bindings.
+/// Fails INVALID_STATE when no frame is active or a pass is still open; a failed submit
+/// aborts the frame so the device can begin a fresh one. Counters (draws, vertices, indices,
+/// uniform pushes/bytes, texture binds) only advance on a successful submit.
 pub fn Frame.submit(move f: Frame, mut d: Device) -> () fails { core.Error } {
     if !d.frame_active {
         d.validation_errors += 1
@@ -584,17 +776,40 @@ pub fn Frame.submit(move f: Frame, mut d: Device) -> () fails { core.Error } {
     }
     let draw_total = f.draws.len()
     for i in 0..draw_total {
-        let draw = f.draws[i]
+        let draw = f.draws[i].clone()
         if draw.indexed {
             d.indices += draw.index_count.to_u64() * draw.instance_count.to_u64()
         } else {
             d.vertices += draw.vertex_count.to_u64() * draw.instance_count.to_u64()
         }
     }
-    let Frame { width, height, passes, draws, .. } = move f
-    let record = FrameRecord { width, height, passes, draws }
+    let uniform_total = f.uniform_pushes.len()
+    let uniform_byte_total = f.uniform_payload.len()
+    let binding_total = f.texture_bindings.len()
+    let Frame {
+        width,
+        height,
+        passes,
+        draws,
+        uniform_pushes,
+        uniform_payload,
+        texture_bindings,
+        ..
+    } = move f
+    let record = FrameRecord {
+        width,
+        height,
+        passes,
+        draws,
+        uniforms: uniform_pushes,
+        uniform_payload,
+        bindings: texture_bindings,
+    }
     d.recorded.push(record)
     d.draws += draw_total
+    d.uniform_pushes += uniform_total
+    d.uniform_push_bytes += uniform_byte_total
+    d.texture_binds += binding_total
     d.frame_active = false
     d.frame_submitted = true
     d.frames_submitted += 1
@@ -638,7 +853,15 @@ pub fn Device.create_buffer(mut d: Device, desc: BufferDesc) -> core.Handle<Buff
         d.validation_errors += 1
         fail core.Error.invalid_argument("buffer usage must set vertex and/or index").with_field("usage")
     }
-    d.buffers.create()
+    let handle = d.buffers.create()
+    let info = BufferInfo { size: desc.size, usage: desc.usage, writes: 0, bytes_written: 0 }
+    let idx = handle.index().to_u64()
+    if idx == d.buffer_meta.len() {
+        d.buffer_meta.push(info)
+    } else {
+        d.buffer_meta[idx] = info
+    }
+    handle
 }
 
 /// Destroys a buffer. Fails INVALID_STATE while a frame is active and INVALID_HANDLE for
@@ -652,6 +875,46 @@ pub fn Device.destroy_buffer(mut d: Device, buffer: core.Handle<BufferTag>) -> (
         d.validation_errors += 1
         fail Table.invalid_error(d.buffers, buffer, "buffer")
     }
+    ()
+}
+
+/// Uploads bytes into a live buffer at `offset` without crossing its recorded size.
+/// Rejected while a frame is active (`INVALID_STATE`), for stale/destroyed/out-of-range
+/// handles (`INVALID_HANDLE`) and for empty data or out-of-range spans (`INVALID_ARGUMENT`,
+/// fields `offset` / `data`). Failed writes never mutate counters or stored metadata.
+pub fn Device.write_buffer(
+    mut d: Device,
+    buffer: core.Handle<BufferTag>,
+    offset: u64,
+    data: [u8],
+) -> () fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot write a buffer while a frame is active")
+    }
+    if !Table.is_alive(d.buffers, buffer) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.buffers, buffer, "buffer")
+    }
+    let idx = buffer.index().to_u64()
+    let size = d.buffer_meta[idx].size
+    if offset > size {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("buffer write offset is past the end of the buffer").with_field("offset")
+    }
+    let len = data.len()
+    if len == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("buffer write data must be non-empty").with_field("data")
+    }
+    if len > size - offset {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("buffer write exceeds the buffer size").with_field("data")
+    }
+    d.buffer_meta[idx].writes += 1
+    d.buffer_meta[idx].bytes_written += len
+    d.buffer_writes += 1
+    d.buffer_write_bytes += len
     ()
 }
 
@@ -674,7 +937,21 @@ pub fn Device.create_texture(mut d: Device, desc: TextureDesc) -> core.Handle<Te
         d.validation_errors += 1
         fail core.Error.invalid_argument("depth formats are not supported for user textures").with_field("format")
     }
-    d.textures.create()
+    let handle = d.textures.create()
+    let info = TextureInfo {
+        width: desc.width,
+        height: desc.height,
+        format: desc.format,
+        writes: 0,
+        bytes_written: 0,
+    }
+    let idx = handle.index().to_u64()
+    if idx == d.texture_meta.len() {
+        d.texture_meta.push(info)
+    } else {
+        d.texture_meta[idx] = info
+    }
+    handle
 }
 
 pub fn Device.destroy_texture(mut d: Device, texture: core.Handle<TextureTag>) -> () fails { core.Error } {
@@ -686,6 +963,49 @@ pub fn Device.destroy_texture(mut d: Device, texture: core.Handle<TextureTag>) -
         d.validation_errors += 1
         fail Table.invalid_error(d.textures, texture, "texture")
     }
+    ()
+}
+
+/// Uploads a full texture image: row-major, row 0 is the top image row, rows are
+/// `bytes_per_row` bytes apart (>= width * 4 for the supported 4-byte RGBA/BGRA formats)
+/// and `data.len()` must equal `bytes_per_row * height`. Rejected while a frame is active
+/// (`INVALID_STATE`), for stale/destroyed/out-of-range handles (`INVALID_HANDLE`) and for
+/// invalid stride or payload length (`INVALID_ARGUMENT`, fields `bytes_per_row` / `data`).
+pub fn Device.write_texture(
+    mut d: Device,
+    texture: core.Handle<TextureTag>,
+    data: [u8],
+    bytes_per_row: u32,
+) -> () fails { core.Error } {
+    if d.frame_active {
+        d.validation_errors += 1
+        fail core.Error.new(core.ErrorCode.InvalidState, "cannot write a texture while a frame is active")
+    }
+    if !Table.is_alive(d.textures, texture) {
+        d.validation_errors += 1
+        fail Table.invalid_error(d.textures, texture, "texture")
+    }
+    let idx = texture.index().to_u64()
+    let meta = d.texture_meta[idx]
+    let min_row = meta.width.to_u64() * 4
+    if bytes_per_row == 0 {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("texture bytes_per_row must be non-zero").with_field("bytes_per_row")
+    }
+    let row = bytes_per_row.to_u64()
+    if row < min_row {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("texture bytes_per_row must be at least width * 4 bytes").with_field("bytes_per_row")
+    }
+    let expected = row * meta.height.to_u64()
+    if data.len() != expected {
+        d.validation_errors += 1
+        fail core.Error.invalid_argument("texture upload data must contain bytes_per_row * height bytes").with_field("data")
+    }
+    d.texture_meta[idx].writes += 1
+    d.texture_meta[idx].bytes_written += data.len()
+    d.texture_writes += 1
+    d.texture_write_bytes += data.len()
     ()
 }
 

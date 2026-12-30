@@ -1,0 +1,386 @@
+namespace platform
+
+fn expected_failure() -> core.Error {
+    core.Error.new(core.ErrorCode.NotFound, "expected failure did not happen")
+}
+
+test "WindowHandle exposes parts, copies and compares by index and generation" {
+    let a = WindowHandle.new(2, 3)
+    assert a.index() == 2
+    assert a.generation() == 3
+    let copied = a
+    assert copied == a
+    assert WindowHandle.new(2, 4) != a
+    assert WindowHandle.new(3, 3) != a
+    assert WindowHandle.new(0, 0).index() == 0
+    assert WindowHandle.new(0, 0).generation() == 0
+}
+
+test "WindowSlots allocate, validate, reuse and invalidate handles" {
+    let slots = WindowSlots.new()
+    assert slots.len() == 0
+    let h0 = slots.create()
+    let h1 = slots.create()
+    assert slots.len() == 2
+    assert h0 == WindowHandle.new(0, 1)
+    assert h1 == WindowHandle.new(1, 1)
+    assert slots.is_alive(h0)
+    assert slots.is_alive(h1)
+    assert !slots.is_alive(WindowHandle.new(0, 2))
+    assert !slots.is_alive(WindowHandle.new(2, 1))
+    assert !slots.is_alive(WindowHandle.new(0, 0))
+
+    slots.destroy(h0)?
+    assert !slots.is_alive(h0)
+    assert slots.len() == 1
+    // The destroyed handle is rejected and reports INVALID_HANDLE with field context.
+    let stale = try {
+        slots.destroy(h0)?
+        expected_failure()
+    } catch { e => e }
+    assert stale.code == core.ErrorCode.InvalidHandle
+    assert stale.code.as_str() == "INVALID_HANDLE"
+    assert stale.context.field == Option.Some("window")
+    assert stale.suggestion.is_some()
+
+    // Reusing the freed slot bumps the generation; the old handle stays invalid.
+    let h2 = slots.create()
+    assert h2 == WindowHandle.new(0, 2)
+    assert h2.index() == 0
+    assert h2.generation() == 2
+    assert slots.is_alive(h2)
+    assert !slots.is_alive(h0)
+    assert slots.len() == 2
+
+    // Unknown/out-of-range handle fails without changing the table.
+    let unknown = try {
+        slots.destroy(WindowHandle.new(9, 1))?
+        expected_failure()
+    } catch { e => e }
+    assert unknown.code == core.ErrorCode.InvalidHandle
+    assert unknown.context.field == Option.Some("window")
+    assert slots.len() == 2
+
+    // Free-list reuse is deterministic (most recently freed slot first).
+    slots.destroy(h1)?
+    slots.destroy(h2)?
+    let h3 = slots.create()
+    assert h3 == WindowHandle.new(0, 3)
+    assert slots.len() == 1
+    assert !slots.is_alive(h1)
+    assert !slots.is_alive(h2)
+}
+
+test "WindowDesc validation accepts defaults and rejects zero size with field context" {
+    let desc = WindowDesc { title: "BloodEngine", width: 1280, height: 720 }
+    assert desc.resizable
+    assert desc.high_dpi
+    WindowDesc.validate(desc)?
+    assert desc == WindowDesc {
+        title: "BloodEngine",
+        width: 1280,
+        height: 720,
+        resizable: true,
+        high_dpi: true,
+    }
+    assert desc != WindowDesc { title: "BloodEngine", width: 1280, height: 720, resizable: false }
+    assert desc != WindowDesc { title: "Other", width: 1280, height: 720 }
+    let custom = WindowDesc { title: "Tiny", width: 1, height: 1, resizable: false, high_dpi: false }
+    WindowDesc.validate(custom)?
+
+    let zero_width = try {
+        WindowDesc.validate(WindowDesc { title: "W", width: 0, height: 720 })?
+        expected_failure()
+    } catch { e => e }
+    assert zero_width.code == core.ErrorCode.InvalidArgument
+    assert zero_width.code.as_str() == "INVALID_ARGUMENT"
+    assert zero_width.context.field == Option.Some("width")
+    assert zero_width.suggestion.is_some()
+    assert zero_width.message.contains("width")
+
+    let zero_height = try {
+        WindowDesc.validate(WindowDesc { title: "W", width: 1280, height: 0 })?
+        expected_failure()
+    } catch { e => e }
+    assert zero_height.code == core.ErrorCode.InvalidArgument
+    assert zero_height.context.field == Option.Some("height")
+    assert zero_height.suggestion.is_some()
+
+    // Width is validated before height when both are zero.
+    let both_zero = try {
+        WindowDesc.validate(WindowDesc { title: "W", width: 0, height: 0 })?
+        expected_failure()
+    } catch { e => e }
+    assert both_zero.context.field == Option.Some("width")
+}
+
+test "WindowMetrics validation and minimized invariant" {
+    let metrics = WindowMetrics.new(1280, 720, 2560, 1440)?
+    assert metrics.logical_width == 1280
+    assert metrics.logical_height == 720
+    assert metrics.pixel_width == 2560
+    assert metrics.pixel_height == 1440
+    assert !metrics.is_minimized()
+    WindowMetrics.validate(metrics)?
+
+    // Zero pixel extents in either or both dimensions mean minimized and stay valid.
+    let minimized = WindowMetrics.new(1280, 720, 0, 0)?
+    assert minimized.is_minimized()
+    assert !metrics.is_minimized()
+    let no_pixel_width = WindowMetrics.new(1280, 720, 0, 1440)?
+    assert no_pixel_width.is_minimized()
+    let no_pixel_height = WindowMetrics.new(1280, 720, 2560, 0)?
+    assert no_pixel_height.is_minimized()
+
+    let zero_logical_width = try {
+        WindowMetrics.new(0, 720, 0, 0)?
+        expected_failure()
+    } catch { e => e }
+    assert zero_logical_width.code == core.ErrorCode.InvalidArgument
+    assert zero_logical_width.code.as_str() == "INVALID_ARGUMENT"
+    assert zero_logical_width.context.field == Option.Some("logical_width")
+    assert zero_logical_width.suggestion.is_some()
+
+    let zero_logical_height = try {
+        WindowMetrics.validate(WindowMetrics {
+            logical_width: 1280,
+            logical_height: 0,
+            pixel_width: 1280,
+            pixel_height: 720,
+        })?
+        expected_failure()
+    } catch { e => e }
+    assert zero_logical_height.code == core.ErrorCode.InvalidArgument
+    assert zero_logical_height.context.field == Option.Some("logical_height")
+
+    let both_logical_zero = try {
+        WindowMetrics.new(0, 0, 0, 0)?
+        expected_failure()
+    } catch { e => e }
+    assert both_logical_zero.context.field == Option.Some("logical_width")
+
+    // Direct struct construction exposes is_minimized without validation.
+    let direct = WindowMetrics { logical_width: 1, logical_height: 1, pixel_width: 0, pixel_height: 0 }
+    assert direct.is_minimized()
+}
+
+test "platform error helpers use approved core error codes" {
+    let init = init_failed_error("video subsystem unavailable")
+    assert init.code == core.ErrorCode.PlatformInitFailed
+    assert init.code.as_str() == "PLATFORM_INIT_FAILED"
+    assert init.message == "platform initialization failed: video subsystem unavailable"
+    assert init.suggestion.is_some()
+
+    let already = already_initialized_error()
+    assert already.code == core.ErrorCode.PlatformAlreadyInitialized
+    assert already.code.as_str() == "PLATFORM_ALREADY_INITIALIZED"
+    assert already.message.contains("already live")
+    assert already.suggestion.is_some()
+
+    let create = window_create_failed_error("no display")
+    assert create.code == core.ErrorCode.WindowCreateFailed
+    assert create.code.as_str() == "WINDOW_CREATE_FAILED"
+    assert create.message == "window creation failed: no display"
+    assert create.suggestion.is_some()
+
+    let handle = invalid_handle_error("window handle slot 0 generation 1 is stale")
+    assert handle.code == core.ErrorCode.InvalidHandle
+    assert handle.code.as_str() == "INVALID_HANDLE"
+    assert handle.message == "window handle slot 0 generation 1 is stale"
+    assert handle.context.field == Option.Some("window")
+    assert handle.suggestion.is_some()
+}
+
+test "normalized input enums and GamepadId are distinct engine-owned values" {
+    assert KeyCode.Unknown != KeyCode.A
+    assert KeyCode.A != KeyCode.Z
+    assert KeyCode.Digit0 != KeyCode.Digit9
+    assert KeyCode.Left != KeyCode.Right
+    assert KeyCode.Up != KeyCode.Down
+    assert KeyCode.Escape != KeyCode.Enter
+    assert KeyCode.Space != KeyCode.Tab
+    assert KeyCode.LeftShift != KeyCode.RightShift
+    assert KeyCode.LeftCtrl != KeyCode.LeftAlt
+    assert KeyCode.F1 != KeyCode.F12
+    let key = KeyCode.W
+    assert key == KeyCode.W
+
+    assert MouseButton.Left != MouseButton.Right
+    assert MouseButton.Middle != MouseButton.Left
+    assert MouseButton.X1 != MouseButton.X2
+    assert MouseButton.Unknown != MouseButton.Left
+
+    assert GamepadButton.South != GamepadButton.North
+    assert GamepadButton.East != GamepadButton.West
+    assert GamepadButton.DpadUp != GamepadButton.DpadDown
+    assert GamepadButton.LeftShoulder != GamepadButton.RightShoulder
+
+    assert GamepadAxis.LeftX != GamepadAxis.LeftY
+    assert GamepadAxis.RightX != GamepadAxis.RightTrigger
+
+    let pad = GamepadId.new(2)
+    assert pad.index() == 2
+    let copied = pad
+    assert copied == pad
+    assert GamepadId.new(1) != pad
+}
+
+test "platform events construct, compare and match across all categories" {
+    let w = WindowHandle.new(1, 4)
+    let pad_id = GamepadId.new(0)
+
+    let quit = PlatformEvent.QuitRequested
+    let close = PlatformEvent.WindowCloseRequested { window: w }
+    let resized = PlatformEvent.WindowResized { window: w, pixel_width: 0, pixel_height: 720 }
+    let focus = PlatformEvent.WindowFocusChanged { window: w, focused: true }
+    let key = PlatformEvent.KeyChanged { key: KeyCode.W, pressed: true, repeat: false }
+    let mouse_move = PlatformEvent.MouseMoved { x: 10.5, y: 20.0, dx: 1.0, dy: -2.0 }
+    let button = PlatformEvent.MouseButtonChanged { button: MouseButton.Left, pressed: true, x: 10.5, y: 20.0 }
+    let wheel = PlatformEvent.MouseWheel { delta_x: 0.0, delta_y: 1.0 }
+    let connected = PlatformEvent.GamepadConnected { pad: pad_id }
+    let disconnected = PlatformEvent.GamepadDisconnected { pad: pad_id }
+    let pad_button = PlatformEvent.GamepadButtonChanged { pad: pad_id, button: GamepadButton.South, pressed: true }
+    let axis = PlatformEvent.GamepadAxisMoved { pad: pad_id, axis: GamepadAxis.LeftX, value: -1.0 }
+
+    assert quit == PlatformEvent.QuitRequested
+    assert close == PlatformEvent.WindowCloseRequested { window: WindowHandle.new(1, 4) }
+    assert close != PlatformEvent.WindowCloseRequested { window: WindowHandle.new(1, 5) }
+    assert resized != PlatformEvent.WindowResized { window: w, pixel_width: 1280, pixel_height: 720 }
+    assert key != PlatformEvent.KeyChanged { key: KeyCode.W, pressed: false, repeat: false }
+    assert mouse_move != PlatformEvent.MouseMoved { x: 11.0, y: 20.0, dx: 1.0, dy: -2.0 }
+    assert button != PlatformEvent.MouseButtonChanged { button: MouseButton.Right, pressed: true, x: 10.5, y: 20.0 }
+    assert wheel != PlatformEvent.MouseWheel { delta_x: 0.0, delta_y: -1.0 }
+    assert connected != disconnected
+    assert pad_button != PlatformEvent.GamepadButtonChanged { pad: pad_id, button: GamepadButton.North, pressed: true }
+    assert axis != PlatformEvent.GamepadAxisMoved { pad: pad_id, axis: GamepadAxis.RightX, value: -1.0 }
+
+    let events: Vec<PlatformEvent> = Vec.new()
+    events.push(quit)
+    events.push(close)
+    events.push(resized)
+    events.push(focus)
+    events.push(key)
+    events.push(mouse_move)
+    events.push(button)
+    events.push(wheel)
+    events.push(connected)
+    events.push(disconnected)
+    events.push(pad_button)
+    events.push(axis)
+    assert events.len() == 12
+
+    let quit_count = 0u64
+    let close_window = WindowHandle.new(99, 99)
+    let resize_window = WindowHandle.new(99, 99)
+    let resize_pixel_width = 1u32
+    let resize_pixel_height = 1u32
+    let focus_window = WindowHandle.new(99, 99)
+    let focus_focused = false
+    let key_key = KeyCode.Unknown
+    let key_pressed = false
+    let key_repeat = true
+    let mouse_x = 0.0f32
+    let mouse_dx = 0.0f32
+    let button_kind = MouseButton.Unknown
+    let button_pressed = false
+    let button_x = 0.0f32
+    let wheel_x = 0.0f32
+    let wheel_y = 0.0f32
+    let connected_pad = GamepadId.new(99)
+    let disconnected_pad = GamepadId.new(99)
+    let pad_button_kind = GamepadButton.Back
+    let pad_button_pressed = false
+    let axis_kind = GamepadAxis.LeftX
+    let axis_value = 0.0f32
+
+    for ev in events {
+        match ev {
+            PlatformEvent.QuitRequested => {
+                quit_count += 1
+            }
+            PlatformEvent.WindowCloseRequested { window } => {
+                close_window = window
+            }
+            PlatformEvent.WindowResized { window, pixel_width, pixel_height } => {
+                resize_window = window
+                resize_pixel_width = pixel_width
+                resize_pixel_height = pixel_height
+            }
+            PlatformEvent.WindowFocusChanged { window, focused } => {
+                focus_window = window
+                focus_focused = focused
+            }
+            PlatformEvent.KeyChanged { key, pressed, repeat } => {
+                key_key = key
+                key_pressed = pressed
+                key_repeat = repeat
+            }
+            PlatformEvent.MouseMoved { x, y, dx, dy } => {
+                mouse_x = x
+                mouse_dx = dx
+                assert y == 20.0f32
+                assert dy == -2.0f32
+            }
+            PlatformEvent.MouseButtonChanged { button, pressed, x, y } => {
+                button_kind = button
+                button_pressed = pressed
+                button_x = x
+                assert y == 20.0f32
+            }
+            PlatformEvent.MouseWheel { delta_x, delta_y } => {
+                wheel_x = delta_x
+                wheel_y = delta_y
+            }
+            PlatformEvent.GamepadConnected { pad } => {
+                connected_pad = pad
+            }
+            PlatformEvent.GamepadDisconnected { pad } => {
+                disconnected_pad = pad
+            }
+            PlatformEvent.GamepadButtonChanged { pad, button, pressed } => {
+                assert pad == pad_id
+                pad_button_kind = button
+                pad_button_pressed = pressed
+            }
+            PlatformEvent.GamepadAxisMoved { pad, axis, value } => {
+                assert pad == pad_id
+                axis_kind = axis
+                axis_value = value
+            }
+        }
+    }
+
+    assert quit_count == 1
+    assert close_window == w
+    assert resize_window == w
+    assert resize_pixel_width == 0
+    assert resize_pixel_height == 720
+    assert focus_window == w
+    assert focus_focused
+    assert key_key == KeyCode.W
+    assert key_pressed
+    assert !key_repeat
+    assert mouse_x == 10.5f32
+    assert mouse_dx == 1.0f32
+    assert button_kind == MouseButton.Left
+    assert button_pressed
+    assert button_x == 10.5f32
+    assert wheel_x == 0.0f32
+    assert wheel_y == 1.0f32
+    assert connected_pad == pad_id
+    assert disconnected_pad == pad_id
+    assert pad_button_kind == GamepadButton.South
+    assert pad_button_pressed
+    assert axis_kind == GamepadAxis.LeftX
+    assert axis_value == -1.0f32
+}
+
+test "NativeWindowHandle is an opaque copyable u64 boundary wrapper" {
+    let h = NativeWindowHandle { raw: 0x1234_5678_9abc_def0 }
+    assert h.to_raw_u64() == 0x1234_5678_9abc_def0u64
+    let copied = h
+    assert copied == h
+    assert copied.to_raw_u64() == h.to_raw_u64()
+    assert h != NativeWindowHandle { raw: 1 }
+    assert NativeWindowHandle { raw: 0 }.to_raw_u64() == 0u64
+}

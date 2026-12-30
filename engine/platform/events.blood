@@ -1,0 +1,179 @@
+namespace platform
+
+/// Normalized, physical/layout-independent keyboard key (never SDL numeric constants).
+/// Variant names are stable identifiers; new keys are added additively without renames.
+/// Do not depend on numeric/ordinal enum values.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeyCode {
+    Unknown,
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Escape,
+    Enter,
+    Tab,
+    Backspace,
+    Space,
+    Minus,
+    Equals,
+    LeftBracket,
+    RightBracket,
+    Backslash,
+    Semicolon,
+    Apostrophe,
+    Grave,
+    Comma,
+    Period,
+    Slash,
+    CapsLock,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Insert,
+    Delete,
+    LeftShift,
+    RightShift,
+    LeftCtrl,
+    RightCtrl,
+    LeftAlt,
+    RightAlt,
+    LeftMeta,
+    RightMeta,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+}
+
+/// Normalized mouse button.
+@derive(Copy, Eq, Hash, Show)
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    X1,
+    X2,
+    Unknown,
+}
+
+/// Engine-owned gamepad slot identity; assigned on GamepadConnected and invalid after
+/// GamepadDisconnected.
+@derive(Copy, Eq, Hash, Show)
+pub struct GamepadId {
+    priv index: u32
+}
+
+pub fn GamepadId.new(index: u32) -> GamepadId {
+    GamepadId { index }
+}
+
+pub fn GamepadId.index(p: GamepadId) -> u32 {
+    p.index
+}
+
+/// Normalized gamepad button using positional names (never SDL labels).
+@derive(Copy, Eq, Hash, Show)
+pub enum GamepadButton {
+    South,
+    East,
+    West,
+    North,
+    Back,
+    Guide,
+    Start,
+    LeftStick,
+    RightStick,
+    LeftShoulder,
+    RightShoulder,
+    DpadUp,
+    DpadDown,
+    DpadLeft,
+    DpadRight,
+}
+
+/// Normalized gamepad axis. Sticks are [-1.0, 1.0], triggers [0.0, 1.0].
+@derive(Copy, Eq, Hash, Show)
+pub enum GamepadAxis {
+    LeftX,
+    LeftY,
+    RightX,
+    RightY,
+    LeftTrigger,
+    RightTrigger,
+}
+
+/// Normalized platform event. Payloads are engine-owned types only; SDL translation lives
+/// in the future platform/sdl3 backend (BE-005).
+///
+/// Normalization rules:
+/// - KeyChanged: pressed = true on press and auto-repeat (repeat = true only for auto-repeat);
+///   pressed = false on release.
+/// - Mouse coordinates are window-relative logical pixels, origin top-left, +X right, +Y down;
+///   dx/dy are relative motion; wheel deltas are engine-defined steps with positive delta_y
+///   = wheel up/away from user.
+/// - Gamepad sticks [-1.0, 1.0], triggers [0.0, 1.0]; a GamepadId is invalid after disconnect.
+/// - WindowCloseRequested/QuitRequested only report intent; the runtime decides and runs
+///   teardown. WindowResized reports drawable pixel extents (same as WindowMetrics); a zero
+///   pixel dimension means minimized. WindowFocusChanged reports gain/loss.
+/// - Text/IME input and explicit minimized/restored events are not part of the M0 contract.
+@derive(Copy, Eq, Show)
+pub enum PlatformEvent {
+    QuitRequested,
+    WindowCloseRequested { window: WindowHandle },
+    WindowResized { window: WindowHandle, pixel_width: u32, pixel_height: u32 },
+    WindowFocusChanged { window: WindowHandle, focused: bool },
+    KeyChanged { key: KeyCode, pressed: bool, repeat: bool },
+    MouseMoved { x: f32, y: f32, dx: f32, dy: f32 },
+    MouseButtonChanged { button: MouseButton, pressed: bool, x: f32, y: f32 },
+    MouseWheel { delta_x: f32, delta_y: f32 },
+    GamepadConnected { pad: GamepadId },
+    GamepadDisconnected { pad: GamepadId },
+    GamepadButtonChanged { pad: GamepadId, button: GamepadButton, pressed: bool },
+    GamepadAxisMoved { pad: GamepadId, axis: GamepadAxis, value: f32 },
+}

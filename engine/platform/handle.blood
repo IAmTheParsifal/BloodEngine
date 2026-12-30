@@ -1,0 +1,93 @@
+namespace platform
+
+/// Engine-owned window identity: slot index + generation (ADR 0003).
+/// Copyable value type; equality compares index and generation. A handle is valid only
+/// while its slot is alive and keeps the same generation (see [[WindowSlots]] and, once
+/// implemented in BE-005, the Platform window registry). Stale/unknown handles fail with
+/// INVALID_HANDLE and never resolve to a native window.
+@derive(Copy, Eq, Hash, Show)
+pub struct WindowHandle {
+    priv index: u32
+    priv generation: u32
+}
+
+/// Creates a handle from raw parts. Prefer handles returned by WindowSlots.create or,
+/// once implemented, Platform.create_window; hand-built handles are valid only if they
+/// match a live slot.
+pub fn WindowHandle.new(index: u32, generation: u32) -> WindowHandle {
+    WindowHandle { index, generation }
+}
+
+pub fn WindowHandle.index(h: WindowHandle) -> u32 {
+    h.index
+}
+
+pub fn WindowHandle.generation(h: WindowHandle) -> u32 {
+    h.generation
+}
+
+@derive(Copy)
+struct WindowSlot {
+    generation: u32
+    alive: bool
+}
+
+/// Pure window-handle slot table: index + generation allocation with slot reuse and no
+/// native resources or SDL calls. Future Platform window registration is expected to use
+/// this logic; destroying a handle bumps the slot generation so old handles become stale.
+pub struct WindowSlots {
+    slots: Vec<WindowSlot>
+    free: Vec<u32>
+    alive: u64
+}
+
+pub fn WindowSlots.new() -> WindowSlots {
+    let slots: Vec<WindowSlot> = Vec.new()
+    let free: Vec<u32> = Vec.new()
+    WindowSlots { slots, free, alive: 0 }
+}
+
+/// Allocates a handle, reusing the most recently freed slot (LIFO) with its bumped generation.
+pub fn WindowSlots.create(mut s: WindowSlots) -> WindowHandle {
+    if !s.free.is_empty() {
+        let index = s.free.pop() ?? 0
+        let slot = s.slots[index.to_u64()]
+        s.slots[index.to_u64()].alive = true
+        s.alive += 1
+        return WindowHandle.new(index, slot.generation)
+    }
+    let index = s.slots.len().to_u32()
+    s.slots.push(WindowSlot { generation: 1, alive: true })
+    s.alive += 1
+    WindowHandle.new(index, 1)
+}
+
+/// True only when the slot is in range, alive and has the handle's generation.
+pub fn WindowSlots.is_alive(s: WindowSlots, w: WindowHandle) -> bool {
+    let idx = w.index().to_u64()
+    if idx >= s.slots.len() {
+        return false
+    }
+    let slot = s.slots[idx]
+    slot.alive && slot.generation == w.generation()
+}
+
+/// Releases a live slot and bumps its generation so old handles become stale.
+/// Fails with INVALID_HANDLE for stale, unknown or already destroyed handles.
+pub fn WindowSlots.destroy(mut s: WindowSlots, w: WindowHandle) -> () fails { core.Error } {
+    if !WindowSlots.is_alive(s, w) {
+        let detail = "window handle slot ${w.index()} generation ${w.generation()} is stale, unknown or already destroyed"
+        fail invalid_handle_error(detail)
+    }
+    let idx = w.index().to_u64()
+    let next_generation = s.slots[idx].generation + 1
+    s.slots[idx].alive = false
+    s.slots[idx].generation = next_generation
+    s.free.push(w.index())
+    s.alive -= 1
+}
+
+/// Number of live (not destroyed) window handles.
+pub fn WindowSlots.len(s: WindowSlots) -> u64 {
+    s.alive
+}

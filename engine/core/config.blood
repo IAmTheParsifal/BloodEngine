@@ -1,0 +1,192 @@
+namespace core
+
+/// Default application name.
+pub const DEFAULT_APP_NAME: str = "BloodEngine"
+
+/// Default window title for future windowed mode.
+pub const DEFAULT_WINDOW_TITLE: str = "BloodEngine"
+
+/// Default headless flag: true so the default configuration runs without a window or GPU.
+pub const DEFAULT_HEADLESS: bool = true
+
+/// Default window width in pixels.
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1280
+
+/// Default window height in pixels.
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 720
+
+/// Default asset root directory (relative to the project root).
+pub const DEFAULT_ASSET_ROOT: str = "assets"
+
+/// Default minimum log level.
+pub const DEFAULT_LOG_LEVEL: LogLevel = LogLevel.Info
+
+/// Minimum valid window dimension in pixels.
+pub const MIN_WINDOW_DIMENSION: u32 = 1
+
+/// Maximum valid window dimension in pixels.
+pub const MAX_WINDOW_DIMENSION: u32 = 16384
+
+/// Maximum application name length in UTF-8 bytes.
+pub const MAX_APP_NAME_LEN: u64 = 64
+
+/// Maximum window title length in UTF-8 bytes.
+pub const MAX_WINDOW_TITLE_LEN: u64 = 128
+
+/// Maximum asset root length in UTF-8 bytes.
+pub const MAX_ASSET_ROOT_LEN: u64 = 256
+
+/// Maximum catch-up fixed steps accepted in configuration.
+pub const MAX_CONFIG_CATCH_UP: u32 = 64
+
+/// Engine configuration value with documented defaults. Pure data: fields are validated by
+/// `EngineConfig.validate`, which never clamps or mutates values. Fields are consumed by
+/// future subsystems (all marked deferred until the named subsystem exists).
+pub struct EngineConfig {
+    /// Application name; validated non-whitespace, 1..=64 UTF-8 bytes. Runtime/CLI (deferred).
+    pub app_name: str,
+    /// Run without window/GPU when true (default). Runtime/platform (deferred).
+    pub headless: bool,
+    /// Window title for windowed mode; validated non-whitespace, 1..=128 bytes.
+    /// Platform/renderer (deferred).
+    pub title: str,
+    /// Window width in pixels; validated 1..=16384. Platform/renderer (deferred).
+    pub window_width: u32,
+    /// Window height in pixels; validated 1..=16384. Platform/renderer (deferred).
+    pub window_height: u32,
+    /// Maximum frame delta in seconds for FixedStep; validated finite, > 0, <= 60.
+    /// Runtime FixedStep (deferred).
+    pub max_frame_delta_seconds: f64,
+    /// Fixed simulation rate in hertz; validated 1..=MAX_FIXED_HZ (100000). Runtime FixedStep (deferred).
+    pub fixed_hz: u32,
+    /// Maximum fixed catch-up steps per frame; validated 1..=MAX_CONFIG_CATCH_UP (64).
+    /// Runtime FixedStep (deferred).
+    pub max_catch_up: u32,
+    /// Root directory for logical assets; validated non-whitespace, 1..=256 bytes. Assets (deferred).
+    pub asset_root: str,
+    /// Minimum enabled log level. Runtime/CLI Logger (deferred).
+    pub log_level: LogLevel,
+}
+
+/// Default configuration: app/title "BloodEngine", headless true, 1280x720 window,
+/// 60 Hz fixed simulation (DEFAULT_FIXED_HZ), 8 catch-up steps (DEFAULT_MAX_CATCH_UP),
+/// 0.25 s max frame delta (DEFAULT_MAX_FRAME_DELTA_SECONDS), asset root "assets", and
+/// log level Info. Validates cleanly.
+pub fn EngineConfig.defaults() -> EngineConfig {
+    EngineConfig {
+        app_name: DEFAULT_APP_NAME,
+        headless: DEFAULT_HEADLESS,
+        title: DEFAULT_WINDOW_TITLE,
+        window_width: DEFAULT_WINDOW_WIDTH,
+        window_height: DEFAULT_WINDOW_HEIGHT,
+        max_frame_delta_seconds: DEFAULT_MAX_FRAME_DELTA_SECONDS,
+        fixed_hz: DEFAULT_FIXED_HZ,
+        max_catch_up: DEFAULT_MAX_CATCH_UP,
+        asset_root: DEFAULT_ASSET_ROOT,
+        log_level: DEFAULT_LOG_LEVEL,
+    }
+}
+
+fn invalid_config_error(field: str, message: str, suggestion: str) -> Error {
+    Error.new(ErrorCode.InvalidArgument, message)
+        .with_field(field)
+        .with_suggestion(suggestion)
+}
+
+/// Validates every configuration field without clamping or mutating values. Fails with
+/// `INVALID_ARGUMENT`, `context.field` naming the offending field and an actionable
+/// suggestion. Checks in order: app_name, title, window_width, window_height, fixed_hz,
+/// max_catch_up, max_frame_delta_seconds, asset_root. `log_level` is a closed enum and
+/// `headless` is a bool, so they are always valid.
+pub fn EngineConfig.validate(cfg: EngineConfig) -> () fails { Error } {
+    if cfg.app_name.trim().len() == 0 {
+        fail invalid_config_error(
+            "app_name",
+            "app_name must not be empty or whitespace",
+            "Set a non-empty application name (1 to 64 bytes).",
+        )
+    }
+    if cfg.app_name.len() > MAX_APP_NAME_LEN {
+        fail invalid_config_error(
+            "app_name",
+            "app_name must be at most ${MAX_APP_NAME_LEN} bytes",
+            "Shorten app_name to at most 64 UTF-8 bytes.",
+        )
+    }
+
+    if cfg.title.trim().len() == 0 {
+        fail invalid_config_error(
+            "title",
+            "title must not be empty or whitespace",
+            "Set a non-empty window title for windowed mode (1 to 128 bytes).",
+        )
+    }
+    if cfg.title.len() > MAX_WINDOW_TITLE_LEN {
+        fail invalid_config_error(
+            "title",
+            "title must be at most ${MAX_WINDOW_TITLE_LEN} bytes",
+            "Shorten title to at most 128 UTF-8 bytes.",
+        )
+    }
+
+    if cfg.window_width < MIN_WINDOW_DIMENSION || cfg.window_width > MAX_WINDOW_DIMENSION {
+        fail invalid_config_error(
+            "window_width",
+            "window_width must be between ${MIN_WINDOW_DIMENSION} and ${MAX_WINDOW_DIMENSION} pixels",
+            "Set window_width within the supported pixel range.",
+        )
+    }
+    if cfg.window_height < MIN_WINDOW_DIMENSION || cfg.window_height > MAX_WINDOW_DIMENSION {
+        fail invalid_config_error(
+            "window_height",
+            "window_height must be between ${MIN_WINDOW_DIMENSION} and ${MAX_WINDOW_DIMENSION} pixels",
+            "Set window_height within the supported pixel range.",
+        )
+    }
+
+    if cfg.fixed_hz == 0 || cfg.fixed_hz > MAX_FIXED_HZ {
+        fail invalid_config_error(
+            "fixed_hz",
+            "fixed_hz must be between 1 and ${MAX_FIXED_HZ} Hz",
+            "Set fixed_hz within the supported fixed-step rate range.",
+        )
+    }
+    if cfg.max_catch_up == 0 || cfg.max_catch_up > MAX_CONFIG_CATCH_UP {
+        fail invalid_config_error(
+            "max_catch_up",
+            "max_catch_up must be between 1 and ${MAX_CONFIG_CATCH_UP}",
+            "Set max_catch_up to a small positive catch-up bound.",
+        )
+    }
+
+    if !std.f64.is_finite(cfg.max_frame_delta_seconds) || !(cfg.max_frame_delta_seconds > 0.0) {
+        fail invalid_config_error(
+            "max_frame_delta_seconds",
+            "max_frame_delta_seconds must be a finite positive number of seconds",
+            "Set max_frame_delta_seconds to a finite value above 0 (default 0.25).",
+        )
+    }
+    if cfg.max_frame_delta_seconds > MAX_FRAME_DELTA_LIMIT_SECONDS {
+        fail invalid_config_error(
+            "max_frame_delta_seconds",
+            "max_frame_delta_seconds must not exceed ${MAX_FRAME_DELTA_LIMIT_SECONDS} seconds",
+            "Lower max_frame_delta_seconds to at most 60 seconds.",
+        )
+    }
+
+    if cfg.asset_root.trim().len() == 0 {
+        fail invalid_config_error(
+            "asset_root",
+            "asset_root must not be empty or whitespace",
+            "Set a non-empty asset root path (1 to 256 bytes).",
+        )
+    }
+    if cfg.asset_root.len() > MAX_ASSET_ROOT_LEN {
+        fail invalid_config_error(
+            "asset_root",
+            "asset_root must be at most ${MAX_ASSET_ROOT_LEN} bytes",
+            "Shorten asset_root to at most 256 UTF-8 bytes.",
+        )
+    }
+    ()
+}

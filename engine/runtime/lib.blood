@@ -1,4 +1,573 @@
 namespace runtime
 
-/// Package placeholder; BE-019a headless runtime composition is implemented here.
-pub const PACKAGE_VERSION: str = "0.1.0"
+/// Number of runtime-owned lifecycle steps: core/time (0), headless renderer (1),
+/// world/ready (2). Hook callbacks are invoked for the same indices in order.
+pub const INIT_STEP_COUNT: u64 = 3
+
+/// Explicit configuration for a headless runtime. All defaults are the approved Core
+/// FixedStep defaults (60 Hz, 0.25 s clamp, max 8 catch-up steps) and a 64x64 null surface.
+@derive(Copy, Show)
+pub struct RuntimeConfig {
+    pub fixed_hz: u32 = core.DEFAULT_FIXED_HZ,
+    pub max_frame_delta_seconds: f64 = core.DEFAULT_MAX_FRAME_DELTA_SECONDS,
+    pub max_catch_up: u32 = core.DEFAULT_MAX_CATCH_UP,
+    pub surface_width: u32 = 64,
+    pub surface_height: u32 = 64,
+    pub clear_color: Option<render_api.Color> = Option.None,
+}
+
+pub fn RuntimeConfig.with_defaults() -> RuntimeConfig {
+    RuntimeConfig {}
+}
+
+/// Per-fixed-step context passed to `RuntimeHooks.fixed_update`.
+@derive(Copy, Show)
+pub struct StepContext {
+    /// Fixed timestep in seconds (`1.0 / fixed_hz`).
+    pub dt_seconds: f64,
+    /// Zero-based fixed-update invocation index since the last successful initialize.
+    pub step_index: u64,
+}
+
+/// User/game hooks invoked by the runtime through static dispatch. No stored capturing
+/// closures or dynamic dispatch are used. Implement on a host/test state type; the runtime
+/// owns the hook value and exposes read-only access through `Runtime.hooks`.
+pub trait RuntimeHooks {
+    /// Called at the end of runtime init step `index` (0..INIT_STEP_COUNT), after that
+    /// step's runtime resource is ready. Failure unwinds completed earlier steps in reverse
+    /// order; the failing step's own runtime resource is cleaned up by the runtime.
+    fn init_step(mut s: Self, index: u64) -> () fails { core.Error }
+    /// Called once per fixed step with the fixed dt and sequential step index. Failure
+    /// triggers a best-effort reverse-order shutdown and preserves this first error.
+    fn fixed_update(mut s: Self, context: StepContext) -> () fails { core.Error }
+    /// Called during shutdown for completed init steps in descending index order, before
+    /// the runtime releases that step's resource. Shutdown is best-effort; the first error
+    /// is preserved and all remaining steps still run.
+    fn shutdown_step(mut s: Self, index: u64) -> () fails { core.Error }
+}
+
+/// No-op hooks for headless runs that need no user update logic.
+@derive(Copy, Eq, Show)
+pub struct NoopHooks {}
+
+impl RuntimeHooks for NoopHooks {
+    fn init_step(mut s: NoopHooks, index: u64) -> () fails { core.Error } {
+        let _ = index
+        ()
+    }
+
+    fn fixed_update(mut s: NoopHooks, context: StepContext) -> () fails { core.Error } {
+        let _ = context
+        ()
+    }
+
+    fn shutdown_step(mut s: NoopHooks, index: u64) -> () fails { core.Error } {
+        let _ = index
+        ()
+    }
+}
+
+/// Minimal deterministic headless runtime. Owns one `Clock`, one `FixedStep`, one
+/// NullRenderer `Device` with a single headless `Surface` while initialized/running, and
+/// user hooks. No platform, SDL, window, GPU or audio APIs are referenced; the only
+/// renderer path is the pure-logic NullRenderer.
+///
+/// Lifecycle: `initialize` (core service reset → NullRenderer device/surface → world),
+/// `run` (Initialized → Running), deterministic stepping via `step_fixed`/`advance`,
+/// `shutdown` (reverse step order, idempotent). Stepping requires the Running phase and
+/// fails with `INVALID_STATE` otherwise. A failed update unwinds via shutdown and returns
+/// the original update error. Counters reset on each successful initialize start and are
+/// kept after shutdown for inspection until the next initialize.
+pub struct Runtime<H: RuntimeHooks> {
+    config: RuntimeConfig,
+    lifecycle: core.Lifecycle,
+    clock: core.Clock,
+    fixed: core.FixedStep,
+    device: Option<render_api.Device>,
+    surface: Option<render_api.Surface>,
+    hooks: H,
+    frames: u64,
+    fixed_steps: u64,
+    presented_frames: u64,
+}
+
+/// Creates a runtime with the validated configuration and owned hooks. Fails with
+/// `INVALID_ARGUMENT` (field context from Core FixedStep) for invalid fixed-step config.
+/// Surface dimensions are validated by `initialize` when the NullRenderer surface is
+/// created, so invalid dimensions fail initialization and unwind completed steps.
+pub fn Runtime.new<H: RuntimeHooks>(
+    config: RuntimeConfig,
+    move hooks: H,
+) -> Runtime<H> fails { core.Error } {
+    let fixed = core.FixedStep.new(
+        config.fixed_hz,
+        config.max_frame_delta_seconds,
+        config.max_catch_up,
+    )?
+    let lifecycle = core.Lifecycle.new()
+    let clock = core.Clock.new()
+    Runtime {
+        config,
+        lifecycle,
+        clock,
+        fixed,
+        device: Option.None,
+        surface: Option.None,
+        hooks,
+        frames: 0,
+        fixed_steps: 0,
+        presented_frames: 0,
+    }
+}
+
+/// Headless convenience constructor with default config and `NoopHooks`.
+pub fn Runtime.headless() -> Runtime<NoopHooks> fails { core.Error } {
+    Runtime.new(RuntimeConfig.with_defaults(), NoopHooks {})?
+}
+
+fn invalid_state_error(
+    operation: str,
+    phase: core.LifecyclePhase,
+    expected: str,
+    hint: str,
+) -> core.Error {
+    core.Error.new(
+        core.ErrorCode.InvalidState,
+        "${operation} requires runtime phase ${expected} (current phase ${phase.as_str()})",
+    ).with_suggestion(hint)
+}
+
+fn require_running<H: RuntimeHooks>(r: Runtime<H>, operation: str) -> () fails { core.Error } {
+    if r.lifecycle.phase() != core.LifecyclePhase.Running {
+        fail invalid_state_error(
+            operation,
+            r.lifecycle.phase(),
+            "Running",
+            "Call initialize, then run, before stepping or presenting frames.",
+        )
+    }
+    ()
+}
+
+fn missing_renderer_error(operation: str) -> core.Error {
+    core.Error.new(
+        core.ErrorCode.InvalidState,
+        "${operation} requires an initialized headless renderer",
+    ).with_suggestion("Call initialize and run before presenting frames.")
+}
+
+fn release_renderer<H: RuntimeHooks>(mut r: Runtime<H>) {
+    let device = std.mem.replace(mut r.device, Option.None)
+    r.surface = Option.None
+    match device {
+        Option.Some(dev) => {
+            let _final_stats = dev.destroy()
+        },
+        Option.None => (),
+    }
+}
+
+impl<H: RuntimeHooks> core.LifecycleSteps for Runtime<H> {
+    fn init_step_count(s: Runtime<H>) -> u64 {
+        INIT_STEP_COUNT
+    }
+
+    fn init_step(mut s: Runtime<H>, index: u64) -> () fails { core.Error } {
+        if index == 0 {
+            // Core services: fresh deterministic clock, fixed-step scheduler and counters.
+            s.clock = core.Clock.new()
+            s.fixed = core.FixedStep.new(
+                s.config.fixed_hz,
+                s.config.max_frame_delta_seconds,
+                s.config.max_catch_up,
+            )?
+            s.frames = 0
+            s.fixed_steps = 0
+            s.presented_frames = 0
+            s.hooks.init_step(0)?
+            return ()
+        }
+        if index == 1 {
+            // Headless renderer: NullRenderer device + single surface, no GPU/OS calls.
+            let dev = render_api.NullRenderer.create_device(render_api.DeviceDesc {})
+            let surface = render_api.NullRenderer.create_surface(
+                mut dev,
+                s.config.surface_width,
+                s.config.surface_height,
+                render_api.SurfaceDesc {},
+            )?
+            s.device = Option.Some(move dev)
+            s.surface = Option.Some(surface)
+            let hook_result = try s.hooks.init_step(1)
+            match hook_result {
+                Result.Ok(_) => (),
+                Result.Err(e) => {
+                    release_renderer(mut s)
+                    fail e
+                },
+            }
+            return ()
+        }
+        if index == 2 {
+            // World/ready step (game state hooks attach here; ECS world comes with BE-029+).
+            s.hooks.init_step(2)?
+            return ()
+        }
+        fail invalid_state_error(
+            "runtime init_step",
+            s.lifecycle.phase(),
+            "valid step index",
+            "Lifecycle step indices must be in 0..INIT_STEP_COUNT.",
+        )
+    }
+
+    fn shutdown_step(mut s: Runtime<H>, index: u64) -> () fails { core.Error } {
+        if index == 2 {
+            s.hooks.shutdown_step(2)?
+            return ()
+        }
+        if index == 1 {
+            let hook_result = try s.hooks.shutdown_step(1)
+            release_renderer(mut s)
+            match hook_result {
+                Result.Ok(_) => (),
+                Result.Err(e) => fail e,
+            }
+            return ()
+        }
+        if index == 0 {
+            s.hooks.shutdown_step(0)?
+            return ()
+        }
+        fail invalid_state_error(
+            "runtime shutdown_step",
+            s.lifecycle.phase(),
+            "valid step index",
+            "Lifecycle step indices must be in 0..INIT_STEP_COUNT.",
+        )
+    }
+}
+
+/// Initializes the runtime (Created or Stopped → Initialized). Steps run in acquisition
+/// order: core/time, headless renderer, world. On failure, completed steps unwind in
+/// reverse order and the first error is returned unchanged; the phase becomes Failed.
+pub fn Runtime.initialize<H: RuntimeHooks>(mut r: Runtime<H>) -> () fails { core.Error } {
+    let lc = r.lifecycle
+    let result = try core.Lifecycle.initialize(mut lc, mut r)
+    r.lifecycle = lc
+    match result {
+        Result.Ok(_) => (),
+        Result.Err(e) => fail e,
+    }
+}
+
+/// Transitions Initialized → Running. Any other phase fails with INVALID_STATE unchanged.
+pub fn Runtime.run<H: RuntimeHooks>(mut r: Runtime<H>) -> () fails { core.Error } {
+    let lc = r.lifecycle
+    let result = try core.Lifecycle.run(mut lc)
+    r.lifecycle = lc
+    match result {
+        Result.Ok(_) => (),
+        Result.Err(e) => fail e,
+    }
+}
+
+/// Shuts the runtime down, releasing completed steps in reverse index order (2 → 1 → 0).
+/// Idempotent from Stopped; best-effort on step failures, preserving the first shutdown
+/// error while still releasing the renderer and running remaining steps.
+pub fn Runtime.shutdown<H: RuntimeHooks>(mut r: Runtime<H>) -> () fails { core.Error } {
+    let lc = r.lifecycle
+    let result = try core.Lifecycle.shutdown(mut lc, mut r)
+    r.lifecycle = lc
+    match result {
+        Result.Ok(_) => (),
+        Result.Err(e) => fail e,
+    }
+}
+
+fn unwind_after_failure<H: RuntimeHooks>(mut r: Runtime<H>) {
+    let lc = r.lifecycle
+    let _cleanup = try core.Lifecycle.shutdown(mut lc, mut r)
+    r.lifecycle = lc
+}
+
+fn present_with(
+    s: render_api.Surface,
+    mut d: render_api.Device,
+    clear_color: Option<render_api.Color>,
+) -> bool fails { core.Error } {
+    let frame_opt = s.begin_frame(mut d)?
+    match frame_opt {
+        Option.Some(frame) => {
+            let full = render_api.Viewport {
+                x: 0,
+                y: 0,
+                width: frame.width(),
+                height: frame.height(),
+            }
+            frame.begin_pass(mut d, render_api.RenderPassDesc {
+                clear_color,
+                depth_test: false,
+                viewport: full,
+            })?
+            frame.end_pass(mut d)?
+            frame.submit(mut d)?
+            s.present(mut d)?
+            true
+        },
+        Option.None => false,
+    }
+}
+
+fn present_frame<H: RuntimeHooks>(mut r: Runtime<H>) -> () fails { core.Error } {
+    let surface = match r.surface {
+        Option.Some(s) => s,
+        Option.None => fail missing_renderer_error("present_frame"),
+    }
+    let device_opt = std.mem.replace(mut r.device, Option.None)
+    let dev = match device_opt {
+        Option.Some(d) => d,
+        Option.None => fail missing_renderer_error("present_frame"),
+    }
+    let outcome = try present_with(surface, mut dev, r.config.clear_color)
+    r.device = Option.Some(move dev)
+    match outcome {
+        Result.Ok(presented) => {
+            if presented {
+                r.presented_frames += 1
+            }
+            ()
+        },
+        Result.Err(e) => fail e,
+    }
+}
+
+/// Executes exactly one fixed update with the configured fixed dt (no clock/accumulator
+/// advance and no frame presentation). Requires Running; returns INVALID_STATE otherwise.
+/// A failing hook triggers reverse-order shutdown unwind and preserves the update error.
+pub fn Runtime.step_fixed<H: RuntimeHooks>(mut r: Runtime<H>) -> () fails { core.Error } {
+    require_running(r, "step_fixed")?
+    let dt = r.fixed.fixed_dt_seconds()
+    let context = StepContext { dt_seconds: dt, step_index: r.fixed_steps }
+    let result = try r.hooks.fixed_update(context)
+    match result {
+        Result.Ok(_) => (),
+        Result.Err(e) => {
+            unwind_after_failure(mut r)
+            fail e
+        },
+    }
+    r.fixed_steps += 1
+    ()
+}
+
+/// Advances one deterministic frame by `frame_delta_seconds`: advances the runtime Clock
+/// by the sanitized/clamped delta, advances the owned FixedStep scheduler, executes
+/// `result.steps` fixed updates with fixed dt, then presents/records one frame through the
+/// NullRenderer. Requires Running; returns INVALID_STATE otherwise. A failing hook or
+/// presentation unwinds via reverse-order shutdown and preserves the first error. Runtime
+/// `frames` counts FixedStep advances (including frames with zero steps); `presented_frames`
+/// counts frames that were submitted and presented (a minimized surface skips presentation
+/// non-fatally and is reflected in renderer stats `frames_skipped`).
+pub fn Runtime.advance<H: RuntimeHooks>(
+    mut r: Runtime<H>,
+    frame_delta_seconds: f64,
+) -> () fails { core.Error } {
+    require_running(r, "advance")?
+    let max_delta = r.fixed.max_frame_delta_seconds()
+    let invalid = !std.f64.is_finite(frame_delta_seconds) || frame_delta_seconds < 0.0
+    let clamped = !invalid && frame_delta_seconds > max_delta
+    let effective = if invalid {
+        0.0
+    } else if clamped {
+        max_delta
+    } else {
+        frame_delta_seconds
+    }
+    let nanos = std.f64.to_i64(std.f64.round(effective * core.NANOS_PER_SECOND.to_f64()))
+    let clock_result = try core.Clock.advance(mut r.clock, core.Duration.from_nanos(nanos))
+    match clock_result {
+        Result.Ok(_) => (),
+        Result.Err(e) => {
+            unwind_after_failure(mut r)
+            fail e
+        },
+    }
+
+    let step_result = r.fixed.advance(frame_delta_seconds)
+    r.frames += 1
+    let i = 0u32
+    while i < step_result.steps {
+        let context = StepContext {
+            dt_seconds: step_result.fixed_dt_seconds,
+            step_index: r.fixed_steps,
+        }
+        let update_result = try r.hooks.fixed_update(context)
+        match update_result {
+            Result.Ok(_) => (),
+            Result.Err(e) => {
+                unwind_after_failure(mut r)
+                fail e
+            },
+        }
+        r.fixed_steps += 1
+        i += 1
+    }
+
+    let present_result = try present_frame(mut r)
+    match present_result {
+        Result.Ok(_) => (),
+        Result.Err(e) => {
+            unwind_after_failure(mut r)
+            fail e
+        },
+    }
+    ()
+}
+
+// ---- Read-only accessors ----
+
+pub fn Runtime.phase<H: RuntimeHooks>(r: Runtime<H>) -> core.LifecyclePhase {
+    r.lifecycle.phase()
+}
+
+pub fn Runtime.is_running<H: RuntimeHooks>(r: Runtime<H>) -> bool {
+    r.lifecycle.is_running()
+}
+
+pub fn Runtime.config<H: RuntimeHooks>(r: Runtime<H>) -> RuntimeConfig {
+    r.config
+}
+
+pub fn Runtime.hooks<H: RuntimeHooks>(r: Runtime<H>) -> view H {
+    r.hooks
+}
+
+/// Elapsed time on the runtime's deterministic clock (sum of sanitized/clamped frame deltas).
+pub fn Runtime.elapsed<H: RuntimeHooks>(r: Runtime<H>) -> core.Duration {
+    r.clock.elapsed()
+}
+
+pub fn Runtime.elapsed_seconds<H: RuntimeHooks>(r: Runtime<H>) -> f64 {
+    r.clock.elapsed().as_seconds_f64()
+}
+
+pub fn Runtime.fixed_hz<H: RuntimeHooks>(r: Runtime<H>) -> u32 {
+    r.fixed.hz()
+}
+
+pub fn Runtime.fixed_dt_seconds<H: RuntimeHooks>(r: Runtime<H>) -> f64 {
+    r.fixed.fixed_dt_seconds()
+}
+
+/// Fractional fixed-step accumulator remainder (delegates to Core FixedStep).
+pub fn Runtime.accumulator<H: RuntimeHooks>(r: Runtime<H>) -> core.Duration {
+    r.fixed.accumulator()
+}
+
+/// Number of frames advanced through `advance` (matches Core FixedStep.total_frames).
+pub fn Runtime.frames<H: RuntimeHooks>(r: Runtime<H>) -> u64 {
+    r.frames
+}
+
+/// Number of completed fixed updates executed since initialize (both `step_fixed` and
+/// `advance`-driven, including any completed before an update-failure unwind).
+pub fn Runtime.fixed_steps<H: RuntimeHooks>(r: Runtime<H>) -> u64 {
+    r.fixed_steps
+}
+
+/// Number of frames successfully presented through the NullRenderer since initialize.
+pub fn Runtime.presented_frames<H: RuntimeHooks>(r: Runtime<H>) -> u64 {
+    r.presented_frames
+}
+
+pub fn Runtime.dropped_fixed_steps<H: RuntimeHooks>(r: Runtime<H>) -> u64 {
+    r.fixed.dropped_steps()
+}
+
+pub fn Runtime.dropped_time<H: RuntimeHooks>(r: Runtime<H>) -> core.Duration {
+    r.fixed.dropped_time()
+}
+
+pub fn Runtime.clamped_frames<H: RuntimeHooks>(r: Runtime<H>) -> u64 {
+    r.fixed.clamped_frames()
+}
+
+pub fn Runtime.invalid_deltas<H: RuntimeHooks>(r: Runtime<H>) -> u64 {
+    r.fixed.invalid_deltas()
+}
+
+// ---- NullRenderer stats and recorded-frame accessors ----
+
+/// Live NullRenderer stats, or `None` before initialize and after shutdown.
+pub fn Runtime.render_stats<H: RuntimeHooks>(r: Runtime<H>) -> Option<render_api.RenderStats> {
+    match r.device {
+        Option.Some(device) => Option.Some(device.stats()),
+        Option.None => Option.None,
+    }
+}
+
+/// Live device info (backend "null"), or `None` when the renderer is not active.
+pub fn Runtime.renderer_info<H: RuntimeHooks>(r: Runtime<H>) -> Option<render_api.DeviceInfo> {
+    match r.device {
+        Option.Some(device) => Option.Some(device.info()),
+        Option.None => Option.None,
+    }
+}
+
+pub fn Runtime.recorded_frame_count<H: RuntimeHooks>(r: Runtime<H>) -> u64 {
+    match r.device {
+        Option.Some(device) => device.frame_count(),
+        Option.None => 0,
+    }
+}
+
+pub fn Runtime.recorded_frame_width<H: RuntimeHooks>(r: Runtime<H>, frame: u64) -> Option<u32> {
+    match r.device {
+        Option.Some(device) => device.frame_width(frame),
+        Option.None => Option.None,
+    }
+}
+
+pub fn Runtime.recorded_frame_height<H: RuntimeHooks>(r: Runtime<H>, frame: u64) -> Option<u32> {
+    match r.device {
+        Option.Some(device) => device.frame_height(frame),
+        Option.None => Option.None,
+    }
+}
+
+pub fn Runtime.recorded_frame_pass_count<H: RuntimeHooks>(r: Runtime<H>, frame: u64) -> u32 {
+    match r.device {
+        Option.Some(device) => device.frame_pass_count(frame),
+        Option.None => 0,
+    }
+}
+
+pub fn Runtime.recorded_frame_draw_count<H: RuntimeHooks>(r: Runtime<H>, frame: u64) -> u32 {
+    match r.device {
+        Option.Some(device) => device.frame_draw_count(frame),
+        Option.None => 0,
+    }
+}
+
+pub fn Runtime.recorded_frame_pass<H: RuntimeHooks>(
+    r: Runtime<H>,
+    frame: u64,
+    pass: u32,
+) -> Option<render_api.PassRecord> {
+    match r.device {
+        Option.Some(device) => device.frame_pass(frame, pass),
+        Option.None => Option.None,
+    }
+}
+
+pub fn Runtime.recorded_frame_draw<H: RuntimeHooks>(
+    r: Runtime<H>,
+    frame: u64,
+    draw: u32,
+) -> Option<render_api.DrawRecord> {
+    match r.device {
+        Option.Some(device) => device.frame_draw(frame, draw),
+        Option.None => Option.None,
+    }
+}

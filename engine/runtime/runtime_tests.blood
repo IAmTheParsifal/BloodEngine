@@ -1,0 +1,724 @@
+namespace runtime
+
+struct TestHooks {
+    calls: Vec<str>,
+    dt_values: Vec<f64>,
+    step_indices: Vec<u64>,
+    updates: u64,
+    fail_init_at: i64,
+    fail_shutdown_at: i64,
+    fail_update_at: i64,
+}
+
+fn TestHooks.new() -> TestHooks {
+    let calls: Vec<str> = Vec.new()
+    let dt_values: Vec<f64> = Vec.new()
+    let step_indices: Vec<u64> = Vec.new()
+    TestHooks {
+        calls,
+        dt_values,
+        step_indices,
+        updates: 0,
+        fail_init_at: -1,
+        fail_shutdown_at: -1,
+        fail_update_at: -1,
+    }
+}
+
+impl RuntimeHooks for TestHooks {
+    fn init_step(mut s: TestHooks, index: u64) -> () fails { core.Error } {
+        s.calls.push("init:${index}")
+        if index.to_i64() == s.fail_init_at {
+            fail core.Error.new(
+                core.ErrorCode.InvalidArgument,
+                "hook init failure at ${index}",
+            ).with_field("hook_init")
+        }
+        ()
+    }
+
+    fn fixed_update(mut s: TestHooks, context: StepContext) -> () fails { core.Error } {
+        s.calls.push("update")
+        s.dt_values.push(context.dt_seconds)
+        s.step_indices.push(context.step_index)
+        s.updates += 1
+        if s.updates.to_i64() == s.fail_update_at {
+            fail core.Error.new(core.ErrorCode.InvalidState, "hook update failure")
+                .with_field("hook_update")
+        }
+        ()
+    }
+
+    fn shutdown_step(mut s: TestHooks, index: u64) -> () fails { core.Error } {
+        s.calls.push("shutdown:${index}")
+        if index.to_i64() == s.fail_shutdown_at {
+            fail core.Error.new(
+                core.ErrorCode.InvalidArgument,
+                "hook shutdown failure at ${index}",
+            ).with_field("hook_shutdown")
+        }
+        ()
+    }
+}
+
+fn effective_delta(delta: f64, max_delta: f64) -> f64 {
+    if !std.f64.is_finite(delta) || delta < 0.0 {
+        0.0
+    } else if delta > max_delta {
+        max_delta
+    } else {
+        delta
+    }
+}
+
+test "runtime rejects invalid configuration" {
+    let defaults = RuntimeConfig.with_defaults()
+    assert defaults.fixed_hz == core.DEFAULT_FIXED_HZ
+    assert defaults.max_frame_delta_seconds == core.DEFAULT_MAX_FRAME_DELTA_SECONDS
+    assert defaults.max_catch_up == core.DEFAULT_MAX_CATCH_UP
+    assert defaults.surface_width == 64
+    assert defaults.surface_height == 64
+    assert defaults.clear_color.is_none()
+
+    let h_hz = TestHooks.new()
+    let e_hz = try {
+        let _rt = Runtime.new(RuntimeConfig { fixed_hz: 0 }, move h_hz)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_hz.code == core.ErrorCode.InvalidArgument
+    if e_hz.context.field is .Some(f) {
+        assert f == "hz"
+    } else {
+        assert false
+    }
+
+    let h_delta = TestHooks.new()
+    let e_delta = try {
+        let _rt = Runtime.new(RuntimeConfig { max_frame_delta_seconds: -1.0 }, move h_delta)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_delta.code == core.ErrorCode.InvalidArgument
+    if e_delta.context.field is .Some(f) {
+        assert f == "max_frame_delta_seconds"
+    } else {
+        assert false
+    }
+
+    let h_catch = TestHooks.new()
+    let e_catch = try {
+        let _rt = Runtime.new(RuntimeConfig { max_catch_up: 0 }, move h_catch)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_catch.code == core.ErrorCode.InvalidArgument
+    if e_catch.context.field is .Some(f) {
+        assert f == "max_catch_up"
+    } else {
+        assert false
+    }
+}
+
+test "runtime headless init, fixed steps and shutdown order" {
+    let clear = render_api.Color.rgba(0.25, 0.5, 0.75, 1.0)
+    let config = RuntimeConfig {
+        surface_width: 320,
+        surface_height: 200,
+        clear_color: Option.Some(clear),
+    }
+    let hooks = TestHooks.new()
+    let rt = Runtime.new(config, move hooks)?
+
+    assert rt.phase() == core.LifecyclePhase.Created
+    assert !rt.is_running()
+    assert rt.frames() == 0
+    assert rt.fixed_steps() == 0
+    assert rt.presented_frames() == 0
+    assert rt.render_stats().is_none()
+    assert rt.renderer_info().is_none()
+    assert rt.recorded_frame_count() == 0
+
+    // Stepping before initialize fails with INVALID_STATE and touches no hooks.
+    let e_before = try {
+        rt.step_fixed()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_before.code == core.ErrorCode.InvalidState
+    assert e_before.message.contains("step_fixed")
+    assert e_before.suggestion.is_some()
+
+    rt.initialize()?
+    assert rt.phase() == core.LifecyclePhase.Initialized
+    assert !rt.is_running()
+    assert rt.render_stats().is_some()
+    assert rt.renderer_info().is_some()
+
+    // Double initialize and stepping before run are invalid.
+    let e_double = try {
+        rt.initialize()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_double.code == core.ErrorCode.InvalidState
+    assert rt.phase() == core.LifecyclePhase.Initialized
+
+    let e_not_running = try {
+        rt.step_fixed()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_not_running.code == core.ErrorCode.InvalidState
+    assert e_not_running.message.contains("step_fixed")
+    assert e_not_running.message.contains("Running")
+
+    rt.run()?
+    assert rt.phase() == core.LifecyclePhase.Running
+    assert rt.is_running()
+
+    let expected_dt = rt.fixed_dt_seconds()
+    assert expected_dt == 1.0 / 60.0
+    assert rt.fixed_hz() == 60
+
+    rt.step_fixed()?
+    rt.step_fixed()?
+    rt.step_fixed()?
+    assert rt.fixed_steps() == 3
+    assert rt.frames() == 0
+    assert rt.presented_frames() == 0
+    assert rt.elapsed().is_zero()
+    assert rt.accumulator().is_zero()
+    assert rt.recorded_frame_count() == 0
+
+    let stats_opt = rt.render_stats()
+    assert stats_opt.is_some()
+    if stats_opt is .Some(stats) {
+        assert stats.frames_begun == 0
+        assert stats.frames_submitted == 0
+        assert stats.frames_presented == 0
+        assert stats.passes == 0
+        assert stats.validation_errors == 0
+    }
+
+    rt.shutdown()?
+    assert rt.phase() == core.LifecyclePhase.Stopped
+    assert !rt.is_running()
+    assert rt.render_stats().is_none()
+    assert rt.renderer_info().is_none()
+    assert rt.recorded_frame_count() == 0
+    // Counters remain readable after shutdown until the next initialize.
+    assert rt.fixed_steps() == 3
+
+    let h = rt.hooks()
+    assert h.updates == 3
+    assert h.dt_values.len() == 3
+    let k = 0u64
+    while k < 3 {
+        assert h.dt_values[k] == expected_dt
+        assert h.step_indices[k] == k
+        k += 1
+    }
+    let calls = h.calls.clone()
+    assert std.text.join(calls, ",")
+        == "init:0,init:1,init:2,update,update,update,shutdown:2,shutdown:1,shutdown:0"
+
+    // Shutdown is idempotent and calls no host steps again.
+    rt.shutdown()?
+    assert rt.phase() == core.LifecyclePhase.Stopped
+    let h2 = rt.hooks()
+    assert h2.calls.len() == 9
+}
+
+test "runtime advance matches core FixedStep policy and presents frames" {
+    let clear = render_api.Color.rgba(0.25, 0.5, 0.75, 1.0)
+    let config = RuntimeConfig {
+        surface_width: 100,
+        surface_height: 80,
+        clear_color: Option.Some(clear),
+    }
+    let hooks = TestHooks.new()
+    let rt = Runtime.new(config, move hooks)?
+    rt.initialize()?
+    rt.run()?
+
+    let reference = core.FixedStep.new(
+        config.fixed_hz,
+        config.max_frame_delta_seconds,
+        config.max_catch_up,
+    )?
+    let max_delta = config.max_frame_delta_seconds
+
+    let deltas: Vec<f64> = Vec.new()
+    deltas.push(0.0)
+    deltas.push(0.001)
+    deltas.push(1.0 / 60.0)
+    deltas.push(0.05)
+    deltas.push(0.03)
+    deltas.push(1.0)
+    deltas.push(1000.0)
+    deltas.push(-0.5)
+    deltas.push(std.f64.NAN)
+    deltas.push(std.f64.INFINITY)
+    deltas.push(0.01)
+    deltas.push(0.01)
+
+    let expected_updates = 0u64
+    let expected_nanos = 0i64
+    let expected_dt = rt.fixed_dt_seconds()
+    let i = 0u64
+    while i < deltas.len() {
+        let delta = deltas[i]
+        let reference_result = reference.advance(delta)
+        rt.advance(delta)?
+
+        let eff = effective_delta(delta, max_delta)
+        expected_nanos += std.f64.to_i64(std.f64.round(eff * 1000000000.0))
+        expected_updates += reference_result.steps.to_u64()
+
+        assert rt.frames() == i + 1
+        assert rt.presented_frames() == i + 1
+        assert rt.fixed_steps() == expected_updates
+        assert rt.accumulator() == reference.accumulator()
+        assert rt.dropped_fixed_steps() == reference.dropped_steps()
+        assert rt.dropped_time() == reference.dropped_time()
+        assert rt.clamped_frames() == reference.clamped_frames()
+        assert rt.invalid_deltas() == reference.invalid_deltas()
+        assert rt.elapsed().nanos() == expected_nanos
+
+        assert rt.recorded_frame_count() == i + 1
+        assert rt.recorded_frame_width(i) == Option.Some(100u32)
+        assert rt.recorded_frame_height(i) == Option.Some(80u32)
+        assert rt.recorded_frame_pass_count(i) == 1
+        assert rt.recorded_frame_draw_count(i) == 0
+        assert rt.recorded_frame_draw(i, 0).is_none()
+
+        let pass_opt = rt.recorded_frame_pass(i, 0)
+        assert pass_opt.is_some()
+        if pass_opt is .Some(pass) {
+            assert pass.viewport.x == 0
+            assert pass.viewport.y == 0
+            assert pass.viewport.width == 100
+            assert pass.viewport.height == 80
+            assert pass.draw_count == 0
+            assert !pass.depth_test
+            if pass.clear_color is .Some(c) {
+                assert c.r == 0.25
+                assert c.g == 0.5
+                assert c.b == 0.75
+                assert c.a == 1.0
+            } else {
+                assert false
+            }
+        }
+
+        let stats_opt = rt.render_stats()
+        assert stats_opt.is_some()
+        if stats_opt is .Some(stats) {
+            assert stats.frames_begun == i + 1
+            assert stats.frames_submitted == i + 1
+            assert stats.frames_presented == i + 1
+            assert stats.frames_skipped == 0
+            assert stats.passes == i + 1
+            assert stats.draws == 0
+            assert stats.validation_errors == 0
+        }
+        i += 1
+    }
+
+    let h = rt.hooks()
+    assert h.updates == expected_updates
+    assert h.dt_values.len() == expected_updates
+    let k = 0u64
+    while k < h.dt_values.len() {
+        assert h.dt_values[k] == expected_dt
+        assert h.step_indices[k] == k
+        k += 1
+    }
+
+    // Sequence exercises clamp, invalid delta and catch-up drop policy.
+    assert rt.clamped_frames() == 2
+    assert rt.invalid_deltas() == 3
+    assert rt.dropped_fixed_steps() == 14
+    assert rt.elapsed_seconds() == expected_nanos.to_f64() / 1000000000.0
+
+    rt.shutdown()?
+}
+
+test "runtime init failure unwinds completed steps and preserves first error" {
+    // Natural failure: zero surface width fails renderer step 1 after core step 0 completed.
+    let hooks = TestHooks.new()
+    let rt = Runtime.new(
+        RuntimeConfig { surface_width: 0, surface_height: 64 },
+        move hooks,
+    )?
+    let e = try {
+        rt.initialize()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e.code == core.ErrorCode.InvalidArgument
+    if e.context.field is .Some(f) {
+        assert f == "width"
+    } else {
+        assert false
+    }
+    assert rt.phase() == core.LifecyclePhase.Failed
+    assert rt.render_stats().is_none()
+    assert rt.renderer_info().is_none()
+    let h = rt.hooks()
+    let calls = h.calls.clone()
+    assert std.text.join(calls, ",") == "init:0,shutdown:0"
+
+    // Shutdown from Failed clears to Stopped without re-running steps.
+    rt.shutdown()?
+    assert rt.phase() == core.LifecyclePhase.Stopped
+    let h_stopped = rt.hooks()
+    assert h_stopped.calls.len() == 2
+
+    // Hook failure at step 1: runtime releases its partial renderer; only step 0 unwinds.
+    let hooks1 = TestHooks.new()
+    hooks1.fail_init_at = 1
+    let rt1 = Runtime.new(RuntimeConfig.with_defaults(), move hooks1)?
+    let e1 = try {
+        rt1.initialize()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e1.code == core.ErrorCode.InvalidArgument
+    assert e1.message.contains("hook init failure at 1")
+    if e1.context.field is .Some(f) {
+        assert f == "hook_init"
+    } else {
+        assert false
+    }
+    assert rt1.phase() == core.LifecyclePhase.Failed
+    assert rt1.render_stats().is_none()
+    let h1 = rt1.hooks()
+    let calls1 = h1.calls.clone()
+    assert std.text.join(calls1, ",") == "init:0,init:1,shutdown:0"
+    rt1.shutdown()?
+    assert rt1.phase() == core.LifecyclePhase.Stopped
+
+    // Hook failure at step 2: unwinds renderer step 1 and core step 0 in reverse.
+    let hooks2 = TestHooks.new()
+    hooks2.fail_init_at = 2
+    let rt2 = Runtime.new(RuntimeConfig.with_defaults(), move hooks2)?
+    let e2 = try {
+        rt2.initialize()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e2.code == core.ErrorCode.InvalidArgument
+    assert e2.message.contains("hook init failure at 2")
+    assert rt2.phase() == core.LifecyclePhase.Failed
+    assert rt2.render_stats().is_none()
+    let h2 = rt2.hooks()
+    let calls2 = h2.calls.clone()
+    assert std.text.join(calls2, ",") == "init:0,init:1,init:2,shutdown:1,shutdown:0"
+    rt2.shutdown()?
+    assert rt2.phase() == core.LifecyclePhase.Stopped
+}
+
+test "runtime update failure unwinds and preserves first error" {
+    let hooks = TestHooks.new()
+    hooks.fail_update_at = 2
+    hooks.fail_shutdown_at = 1
+    let rt = Runtime.new(RuntimeConfig.with_defaults(), move hooks)?
+    rt.initialize()?
+    rt.run()?
+
+    // 0.05 s at 60 Hz is 3 fixed steps; the second update fails.
+    let e = try {
+        rt.advance(0.05)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e.code == core.ErrorCode.InvalidState
+    assert e.message.contains("hook update failure")
+    if e.context.field is .Some(f) {
+        assert f == "hook_update"
+    } else {
+        assert false
+    }
+    assert rt.phase() == core.LifecyclePhase.Stopped
+    assert !rt.is_running()
+    assert rt.frames() == 1
+    assert rt.fixed_steps() == 1
+    assert rt.presented_frames() == 0
+    assert rt.render_stats().is_none()
+
+    let h = rt.hooks()
+    let calls = h.calls.clone()
+    assert std.text.join(calls, ",")
+        == "init:0,init:1,init:2,update,update,shutdown:2,shutdown:1,shutdown:0"
+    assert h.step_indices.len() == 2
+    assert h.step_indices[0] == 0
+    assert h.step_indices[1] == 1
+
+    // step_fixed failure path unwinds the same way.
+    let hooks2 = TestHooks.new()
+    hooks2.fail_update_at = 1
+    let rt2 = Runtime.new(RuntimeConfig.with_defaults(), move hooks2)?
+    rt2.initialize()?
+    rt2.run()?
+    let e2 = try {
+        rt2.step_fixed()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e2.code == core.ErrorCode.InvalidState
+    assert e2.message.contains("hook update failure")
+    assert rt2.phase() == core.LifecyclePhase.Stopped
+    assert rt2.fixed_steps() == 0
+    assert rt2.frames() == 0
+    assert rt2.render_stats().is_none()
+    let h2 = rt2.hooks()
+    let calls2 = h2.calls.clone()
+    assert std.text.join(calls2, ",")
+        == "init:0,init:1,init:2,update,shutdown:2,shutdown:1,shutdown:0"
+}
+
+test "runtime invalid transitions and idempotent shutdown" {
+    let hooks = TestHooks.new()
+    let rt = Runtime.new(RuntimeConfig.with_defaults(), move hooks)?
+    assert rt.phase() == core.LifecyclePhase.Created
+
+    let e_advance = try {
+        rt.advance(0.016)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_advance.code == core.ErrorCode.InvalidState
+    assert e_advance.message.contains("advance")
+
+    // Shutdown from Created is a no-op that calls no host steps.
+    rt.shutdown()?
+    assert rt.phase() == core.LifecyclePhase.Stopped
+    let h_created = rt.hooks()
+    assert h_created.calls.len() == 0
+
+    // Initialize from Stopped starts the restart cycle.
+    rt.initialize()?
+    assert rt.phase() == core.LifecyclePhase.Initialized
+    assert !rt.is_running()
+
+    // Double initialize while Initialized is invalid.
+    let e_init2 = try {
+        rt.initialize()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_init2.code == core.ErrorCode.InvalidState
+    assert rt.phase() == core.LifecyclePhase.Initialized
+
+    rt.run()?
+    assert rt.phase() == core.LifecyclePhase.Running
+
+    // Second run and initialize while Running are invalid.
+    let e_run2 = try {
+        rt.run()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_run2.code == core.ErrorCode.InvalidState
+
+    let e_init_running = try {
+        rt.initialize()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_init_running.code == core.ErrorCode.InvalidState
+    assert rt.phase() == core.LifecyclePhase.Running
+
+    rt.step_fixed()?
+    assert rt.fixed_steps() == 1
+
+    rt.shutdown()?
+    assert rt.phase() == core.LifecyclePhase.Stopped
+    let h_after = rt.hooks()
+    let call_count = h_after.calls.len()
+
+    // Idempotent repeated shutdown.
+    rt.shutdown()?
+    rt.shutdown()?
+    assert rt.phase() == core.LifecyclePhase.Stopped
+    let h_idem = rt.hooks()
+    assert h_idem.calls.len() == call_count
+
+    // Operations after shutdown are invalid transitions.
+    let e_run_stopped = try {
+        rt.run()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_run_stopped.code == core.ErrorCode.InvalidState
+
+    let e_step_stopped = try {
+        rt.step_fixed()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_step_stopped.code == core.ErrorCode.InvalidState
+
+    let e_advance_stopped = try {
+        rt.advance(0.016)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_advance_stopped.code == core.ErrorCode.InvalidState
+}
+
+test "runtime repeated cycles and independent runtimes" {
+    let hooks_a = TestHooks.new()
+    let a = Runtime.new(
+        RuntimeConfig { fixed_hz: 60, surface_width: 64, surface_height: 64 },
+        move hooks_a,
+    )?
+    let hooks_b = TestHooks.new()
+    let b = Runtime.new(
+        RuntimeConfig { fixed_hz: 30, surface_width: 32, surface_height: 16 },
+        move hooks_b,
+    )?
+
+    a.initialize()?
+    b.initialize()?
+    a.run()?
+    b.run()?
+
+    a.step_fixed()?
+    b.step_fixed()?
+    a.advance(1.0 / 60.0)?
+    b.advance(0.034)?
+
+    assert a.fixed_steps() == 2
+    assert b.fixed_steps() == 2
+    assert a.frames() == 1
+    assert b.frames() == 1
+    assert a.presented_frames() == 1
+    assert b.presented_frames() == 1
+    assert a.fixed_hz() == 60
+    assert b.fixed_hz() == 30
+    assert a.fixed_dt_seconds() == 1.0 / 60.0
+    assert b.fixed_dt_seconds() == 1.0 / 30.0
+    assert a.recorded_frame_count() == 1
+    assert b.recorded_frame_count() == 1
+    assert a.recorded_frame_width(0) == Option.Some(64u32)
+    assert a.recorded_frame_height(0) == Option.Some(64u32)
+    assert b.recorded_frame_width(0) == Option.Some(32u32)
+    assert b.recorded_frame_height(0) == Option.Some(16u32)
+
+    let ha = a.hooks()
+    assert ha.updates == 2
+    assert ha.dt_values.len() == 2
+    assert ha.dt_values[0] == 1.0 / 60.0
+    assert ha.dt_values[1] == 1.0 / 60.0
+    let hb = b.hooks()
+    assert hb.updates == 2
+    assert hb.dt_values.len() == 2
+    assert hb.dt_values[0] == 1.0 / 30.0
+    assert hb.dt_values[1] == 1.0 / 30.0
+
+    // Shutting A down does not affect B.
+    a.shutdown()?
+    assert a.phase() == core.LifecyclePhase.Stopped
+    assert b.phase() == core.LifecyclePhase.Running
+    assert b.is_running()
+    assert a.render_stats().is_none()
+    assert a.recorded_frame_count() == 0
+    b.advance(0.0)?
+    assert b.frames() == 2
+    assert b.presented_frames() == 2
+    assert b.recorded_frame_count() == 2
+
+    // A second cycle on A resets runtime counters and renderer state.
+    a.initialize()?
+    assert a.phase() == core.LifecyclePhase.Initialized
+    assert a.frames() == 0
+    assert a.fixed_steps() == 0
+    assert a.presented_frames() == 0
+    assert a.elapsed().is_zero()
+    assert a.recorded_frame_count() == 0
+    assert a.render_stats().is_some()
+    a.run()?
+    a.advance(0.0)?
+    assert a.frames() == 1
+    assert a.presented_frames() == 1
+    assert a.recorded_frame_count() == 1
+    let stats_a = a.render_stats()
+    assert stats_a.is_some()
+    if stats_a is .Some(s) {
+        assert s.frames_begun == 1
+        assert s.frames_submitted == 1
+        assert s.frames_presented == 1
+        assert s.validation_errors == 0
+    }
+    // B remains independent while A is in its second cycle.
+    assert b.frames() == 2
+    assert b.fixed_steps() == 2
+
+    b.shutdown()?
+    a.shutdown()?
+    assert b.phase() == core.LifecyclePhase.Stopped
+    assert a.phase() == core.LifecyclePhase.Stopped
+
+    let ha_final = a.hooks()
+    let calls = ha_final.calls.clone()
+    assert std.text.join(calls, ",")
+        == "init:0,init:1,init:2,update,update,shutdown:2,shutdown:1,shutdown:0,init:0,init:1,init:2,shutdown:2,shutdown:1,shutdown:0"
+}
+
+test "runtime shutdown failure is best-effort and preserves first error" {
+    let hooks = TestHooks.new()
+    hooks.fail_shutdown_at = 1
+    let rt = Runtime.new(RuntimeConfig.with_defaults(), move hooks)?
+    rt.initialize()?
+    rt.run()?
+
+    let e = try {
+        rt.shutdown()?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e.code == core.ErrorCode.InvalidArgument
+    assert e.message.contains("hook shutdown failure at 1")
+    if e.context.field is .Some(f) {
+        assert f == "hook_shutdown"
+    } else {
+        assert false
+    }
+    assert rt.phase() == core.LifecyclePhase.Stopped
+    assert rt.render_stats().is_none()
+    let h = rt.hooks()
+    let calls = h.calls.clone()
+    assert std.text.join(calls, ",")
+        == "init:0,init:1,init:2,shutdown:2,shutdown:1,shutdown:0"
+
+    // A second shutdown is an idempotent no-op despite the earlier failure.
+    rt.shutdown()?
+    assert rt.phase() == core.LifecyclePhase.Stopped
+    let h2 = rt.hooks()
+    assert h2.calls.len() == 6
+}
+
+test "runtime headless uses only NullRenderer with no validation errors" {
+    let rt = Runtime.headless()?
+    rt.initialize()?
+    let info_opt = rt.renderer_info()
+    assert info_opt.is_some()
+    if info_opt is .Some(info) {
+        assert info.backend == "null"
+        assert info.adapter_name == "null"
+        assert info.swapchain_format == "rgba8unorm"
+    }
+
+    rt.run()?
+    rt.advance(1.0 / 60.0)?
+    let stats_opt = rt.render_stats()
+    assert stats_opt.is_some()
+    if stats_opt is .Some(stats) {
+        assert stats.frames_begun == 1
+        assert stats.frames_submitted == 1
+        assert stats.frames_presented == 1
+        assert stats.frames_skipped == 0
+        assert stats.passes == 1
+        assert stats.draws == 0
+        assert stats.vertices == 0
+        assert stats.indices == 0
+        assert stats.validation_errors == 0
+        assert stats.buffers.live == 0
+        assert stats.textures.live == 0
+        assert stats.samplers.live == 0
+        assert stats.shaders.live == 0
+        assert stats.pipelines.live == 0
+        assert stats.leaked_resources == 0
+    }
+    assert rt.recorded_frame_count() == 1
+    assert rt.recorded_frame_width(0) == Option.Some(64u32)
+    assert rt.recorded_frame_height(0) == Option.Some(64u32)
+    assert rt.recorded_frame_pass_count(0) == 1
+    assert rt.recorded_frame_draw_count(0) == 0
+    rt.shutdown()?
+    assert rt.render_stats().is_none()
+}

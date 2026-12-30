@@ -1,0 +1,22 @@
+namespace platform
+
+/// INTERNAL BOUNDARY TYPE — platform-owned native window identity for the SDL_GPU backend.
+/// Only engine/renderer/sdl_gpu may import or use this type; it is never re-exported from
+/// the public platform API, renderer API, runtime, input, gameplay, editor or CLI.
+/// With SDL3 it carries the SDL_Window identity owned by platform; the exact FFI
+/// representation must be verified in BE-003/BE-006. Never construct or dereference it
+/// outside platform native internals and renderer/sdl_gpu. It is valid only while the
+/// WindowHandle it was derived from is alive (invalidated by destroy_window/shutdown);
+/// the renderer may retain it only until surface detach, before window destruction.
+/// Placement note: the single `platform` Blood package means `pub` is package-boundary;
+/// this file is the designated boundary module and import/lint enforcement is tracked in BE-009.
+@derive(Copy, Eq, Hash, Show)
+@repr(transparent)
+pub struct NativeWindowHandle {
+    priv raw: u64
+}
+
+/// Sole conversion for the SDL_GPU FFI layer. Internal boundary API, not public gameplay API.
+pub fn NativeWindowHandle.to_raw_u64(h: NativeWindowHandle) -> u64 {
+    h.raw
+}

@@ -60,27 +60,39 @@ never resolve after slot reuse. Mixing handle kinds is a compile error.
 `Frame` is a move-only token (not `Copy`). Frame operations validate against the device and take
 `mut d: Device`:
 
-- `begin_pass(mut f, mut d, RenderPassDesc)` / `end_pass(mut f, mut d)` — one pass open at a time; viewport must be non-zero and inside the frame (`INVALID_ARGUMENT`, field `viewport`); pass counts increment at `begin_pass`.
+- `begin_pass(mut f, mut d, RenderPassDesc)` / `end_pass(mut f, mut d)` — one pass open at a time; viewport must be non-zero and inside the frame (`INVALID_ARGUMENT`, field `viewport`); pass counts increment at `begin_pass`. `RenderPassDesc.clear_color` / `depth_test` / `clear_depth` are the only clear mechanism in this slice: there is no separate mid-pass `clear_color` command (clearing happens at pass open; recorded in `PassRecord.clear_color`).
 - `bind_pipeline(mut f, mut d, pipeline)` — requires an open pass and a live pipeline handle.
 - `bind_vertex_buffer(mut f, mut d, slot, buffer, offset)` — slot 0 only; live buffer handle.
-- `bind_index_buffer(mut f, mut d, buffer, offset)` — live buffer handle.
+- `bind_index_buffer(mut f, mut d, buffer, offset, index_type: IndexType)` — live index buffer handle plus element width (`IndexType.U16` or `IndexType.U32`); recorded in indexed draws.
+- `bind_texture(mut f, mut d, stage: ShaderStage, slot: u32, texture, sampler)` — requires an open pass, `slot < MAX_TEXTURE_SLOTS` (8) per stage and live texture + sampler handles; recorded in the pass binding list, and the most recent binding is snapshotted into each subsequent draw.
+- `push_uniform_data(mut f, mut d, stage: ShaderStage, slot: u32, data: [u8])` — requires an open pass, `slot < MAX_UNIFORM_SLOTS` (4) per stage, non-empty data and `data.len() <= MAX_PUSH_UNIFORM_BYTES` (128 bytes); bytes are appended to the frame's uniform payload and recorded in the pass uniform list.
 - `draw(mut f, mut d, vertex_count, instance_count)` — requires open pass, bound pipeline, bound vertex buffer; zero counts fail `INVALID_ARGUMENT`.
-- `draw_indexed(mut f, mut d, index_count, instance_count)` — additionally requires a bound index buffer.
-- `submit(move f, mut d)` — consumes the frame; fails `INVALID_STATE` if no frame is active or a pass is still open. A failed submit aborts the frame so the device can begin a fresh one.
+- `draw_indexed(mut f, mut d, index_count, instance_count)` — additionally requires a bound index buffer; records `index_type`.
+- `submit(move f, mut d)` — consumes the frame; fails `INVALID_STATE` if no frame is active or a pass is still open. A failed submit aborts the frame so the device can begin a fresh one; counters for draws, vertices, indices, uniform pushes/bytes and texture binds only advance on a successful submit.
 - `Surface.present(s, mut d)` — requires a submitted frame (`INVALID_STATE` otherwise); increments `frames_presented`.
 
-Bindings (pipeline, vertex/index buffer) are reset when a pass opens or closes.
+Bindings (pipeline, vertex/index buffer, index type, texture/sampler snapshot) are reset when a pass opens or closes; uniform pushes and texture binding records accumulate per frame and are partitioned per pass by `PassRecord.first_uniform`/`uniform_count` and `PassRecord.first_texture`/`texture_count`.
 
-### Resources (BE-056)
+### Resources (BE-056/BE-052/BE-053)
 
-Creation/destruction on the device (all fail `INVALID_STATE` while a frame is active; a failed
-creation never allocates a slot):
+Creation/destruction/upload on the device (all fail `INVALID_STATE` while a frame is active and
+`INVALID_HANDLE` with field `handle` for stale, destroyed or out-of-range handles; a failed
+call never allocates a slot or mutates counters/metadata):
 
-- `create_buffer(BufferDesc { size, usage: BufferUsage { vertex, index }, debug_name })` — zero `size` or empty usage fail `INVALID_ARGUMENT`; `destroy_buffer`.
-- `create_texture(TextureDesc { width, height, format, sampled, debug_name })` — zero `width`/`height` and depth formats (`D24UnormS8`, `D32Float`) fail `INVALID_ARGUMENT`; `destroy_texture`.
+- `create_buffer(BufferDesc { size, usage: BufferUsage { vertex, index }, debug_name })` — zero `size` or empty usage fail `INVALID_ARGUMENT`; stores slot metadata (`size`, `usage`) and upload counters; `destroy_buffer`.
+- `buffer_info(mut d, handle) -> Option<BufferInfo>` — live-slot payload metadata and counters: `BufferInfo { size, usage, writes, bytes_written }`; `None` for invalid/stale/out-of-range handles. Slot reuse resets the metadata.
+- `write_buffer(mut d, buffer, offset: u64, data: [u8])` — uploads bytes inside the recorded size: `offset <= size`, non-empty data, `data.len() <= size - offset`. Rejects out-of-range offset with `INVALID_ARGUMENT` field `offset`, empty/over-long data with field `data`; no partial writes. Increments `buffer_writes`/`buffer_write_bytes` and the slot's `writes`/`bytes_written`.
+- `create_texture(TextureDesc { width, height, format, sampled, debug_name })` — zero `width`/`height` and depth formats (`D24UnormS8`, `D32Float`) fail `INVALID_ARGUMENT`; stores slot metadata (`width`, `height`, `format`) and upload counters; `destroy_texture`.
+- `texture_info(mut d, handle) -> Option<TextureInfo>` — `TextureInfo { width, height, format, writes, bytes_written }`; `None` for invalid handles. Slot reuse resets the metadata.
+- `write_texture(mut d, texture, data: [u8], bytes_per_row: u32)` — full-texture upload: row-major, row 0 is the top image row, `bytes_per_row >= width * 4` for the supported 4-byte-per-pixel formats, and `data.len()` must equal `bytes_per_row * height`. Rejects zero/small stride with `INVALID_ARGUMENT` field `bytes_per_row` and wrong payload length with field `data`. Increments `texture_writes`/`texture_write_bytes` and the slot's `writes`/`bytes_written`.
 - `create_sampler(SamplerDesc { min_filter, mag_filter, wrap_u, wrap_v })` (`Linear`/`ClampToEdge` defaults); `destroy_sampler`.
 - `create_shader(ShaderDesc { stage, entry_point, code, debug_name })` — descriptor shape only: non-empty `entry_point` and `code` (`INVALID_ARGUMENT`); `destroy_shader`.
 - `create_pipeline(PipelineDesc { vertex_shader, fragment_shader, vertex_layout, topology, cull, depth_test, depth_write, depth_compare, blend, debug_name })` — validates both shader handles (`INVALID_HANDLE`), non-zero `vertex_layout.stride`, and attributes within the stride (`INVALID_ARGUMENT`); `destroy_pipeline`.
+
+Uploads write outside an active frame only (accepted single-active-frame rule): `write_buffer`
+and `write_texture` fail `INVALID_STATE` while a frame is active. The null backend validates
+payload ranges and records counters; it stores no image/vertex bytes (the backend uploads are
+deferred to BE-055).
 
 Handle errors: every destroy/use of an out-of-range slot, dead slot, stale generation or
 double-destroyed handle fails `INVALID_HANDLE` (field `handle`), increments
@@ -91,25 +103,38 @@ double-destroyed handle fails `INVALID_HANDLE` (field `handle`), increments
 `Device.stats(d) -> RenderStats` (deterministic, cheap):
 
 `frames_begun`, `frames_submitted`, `frames_presented`, `frames_skipped`, `passes`, `draws`,
-`vertices`, `indices`, per-kind `ResourceCounts { live, created, destroyed }` for buffers,
-textures, samplers, shaders and pipelines, `validation_errors`, `leaked_resources` (set by
-`Device.destroy`).
+`vertices`, `indices`, `buffer_writes`, `buffer_write_bytes`, `texture_writes`,
+`texture_write_bytes`, `uniform_pushes`, `uniform_push_bytes`, `texture_binds`, per-kind
+`ResourceCounts { live, created, destroyed }` for buffers, textures, samplers, shaders and
+pipelines, `validation_errors`, `leaked_resources` (set by `Device.destroy`).
 
-`draws`, `vertices` and `indices` are counted at `submit` from the recorded draws
-(`vertices` = `vertex_count * instance_count` for non-indexed draws, `indices` =
-`index_count * instance_count` for indexed draws). `validation_errors` counts every rejected
-handle, descriptor or state-machine attempt.
+`draws`, `vertices` and `indices` (`vertices` = `vertex_count * instance_count` for
+non-indexed draws, `indices` = `index_count * instance_count` for indexed draws),
+`uniform_pushes`, `uniform_push_bytes` and `texture_binds` are counted at `submit` from the
+recorded frame, so an aborted frame contributes none of them. `buffer_writes`,
+`buffer_write_bytes`, `texture_writes` and `texture_write_bytes` are counted immediately on a
+successful upload. `validation_errors` counts every rejected handle, descriptor, range or
+state-machine attempt.
 
 Recorded-frame accessors on `Device` (frames are appended at `submit`):
 
 - `frame_count(d) -> u64`
 - `frame_width(d, frame) -> Option<u32>`, `frame_height(d, frame) -> Option<u32>`
-- `frame_pass_count(d, frame) -> u32`, `frame_draw_count(d, frame) -> u32`
-- `frame_pass(d, frame, pass) -> Option<PassRecord>` — `clear_color`, `depth_test`, `viewport`, `first_draw`, `draw_count`
-- `frame_draw(d, frame, draw) -> Option<DrawRecord>` — `pipeline`, `vertex_buffer`, `vertex_offset`, `index_buffer`, `index_offset`, `indexed`, `vertex_count`, `index_count`, `instance_count`
+- `frame_pass_count(d, frame) -> u32`, `frame_draw_count(d, frame) -> u32`, `frame_uniform_count(d, frame) -> u32`, `frame_texture_binding_count(d, frame) -> u32`
+- `frame_pass(d, frame, pass) -> Option<PassRecord>` — `clear_color`, `depth_test`, `viewport`, `first_draw`, `draw_count`, `first_uniform`, `uniform_count`, `first_texture`, `texture_count`
+- `frame_draw(d, frame, draw) -> Option<DrawRecord>` — `pipeline`, `vertex_buffer`, `vertex_offset`, `index_buffer`, `index_offset`, `index_type: Option<IndexType>`, `texture: Option<Handle<TextureTag>>`, `sampler: Option<Handle<SamplerTag>>`, `indexed`, `vertex_count`, `index_count`, `instance_count`
+- `frame_uniform(d, frame, index) -> Option<UniformPushRecord>` — `stage`, `slot`, `offset`, `size` (byte range in the frame uniform payload)
+- `frame_uniform_data(d, frame, index) -> Option<Vec<u8>>` — copy of the raw bytes pushed by that uniform push
+- `frame_texture_binding(d, frame, index) -> Option<TextureBindingRecord>` — `stage`, `slot`, `texture`, `sampler`
 
-`PassRecord.first_draw`/`draw_count` index into the frame's flat draw list (`frame_draw`).
-Out-of-range frame/pass/draw indices return `None` (or `0` for counts).
+`PassRecord.first_draw`/`draw_count`, `first_uniform`/`uniform_count` and
+`first_texture`/`texture_count` index into the frame's flat draw, uniform-push and
+texture-binding lists (`frame_draw`, `frame_uniform`, `frame_uniform_data`,
+`frame_texture_binding`). `DrawRecord.texture`/`sampler` snapshot the most recently bound
+texture/sampler in the pass at draw time (`None` when nothing was bound in that pass).
+Out-of-range frame/pass/draw/uniform/binding indices return `None` (or `0` for counts).
+`FrameRecord` exposes the same data through `uniform_count`, `uniform`, `uniform_data`,
+`binding_count`, `binding`.
 
 ## Camera math (`render_2d` / `render_3d`)
 
@@ -231,14 +256,20 @@ non-finite or zero-length (`rotation`); `fov_y` non-finite or outside the open i
 ## Known limitations / deferred pieces
 
 - SDL_GPU backend, window surface attach and real GPU resources: blocked until SDL3/native
-  toolchain exist (BE-006, BE-055, `render_sdlgpu`).
-- `Device.write_buffer` / `Device.write_texture` uploads and per-buffer/texture payload sizes:
+  toolchain exist (BE-006, BE-055, `render_sdlgpu`). Real buffer/texture uploads over FFI,
+  backend uniform-push/limit verification (`MAX_PUSH_UNIFORM_BYTES = 128`,
+  `MAX_UNIFORM_SLOTS = 4`, `MAX_TEXTURE_SLOTS = 8` are slice limits, not verified SDL_GPU limits).
+- The null backend does not store uploaded buffer/texture bytes or read back texture content:
+  `write_buffer`/`write_texture` validate ranges/shape and record counters (`BufferInfo` /
+  `TextureInfo`); raw image texel inspection is deferred to the real backend.
+- No separate mid-pass `clear_color` command: `RenderPassDesc.clear_color` (recorded in
+  `PassRecord.clear_color`) is the only clear in this slice.
+- Uniform-buffer resources, texture region/partial uploads, mip levels, texture sampling state
+  beyond bind records, per-draw uniform association (pushes are ordered per pass, not tied to a
+  specific draw), depth-target handling and viewport/scissor state beyond recording: deferred
+  (BE-051+/BE-055).
+- Shader stage/handle correspondence and shader blob validation beyond non-empty checks:
   deferred (BE-051+).
-- `Frame.push_uniform_data`, `Frame.bind_texture`, `Frame.clear_color` as a separate command
-  (pass clear color is recorded via `RenderPassDesc.clear_color`), depth-target handling and
-  viewport/scissor state beyond recording: deferred (BE-051+).
-- Index element type (`U16`/`U32`), texture binding slots, shader stage/handle correspondence
-  and shader blob validation beyond non-empty checks: deferred (BE-051+).
 - 2D sprite/mesh draw paths, batching, render graph, multi-frame-in-flight, offscreen targets
   and lighting: deferred (BE-061/BE-071/BE-060+).
 - A failed `submit` with an open pass aborts the frame (the frame token is consumed); the

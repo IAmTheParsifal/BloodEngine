@@ -1,0 +1,261 @@
+namespace core
+
+/// Severity levels for structured logging, ordered Trace < Debug < Info < Warn < Error.
+@derive(Copy, Eq, Hash, Show)
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// Numeric severity rank (Trace = 0, Debug = 1, Info = 2, Warn = 3, Error = 4).
+pub fn LogLevel.rank(l: LogLevel) -> u8 {
+    match l {
+        LogLevel.Trace => 0,
+        LogLevel.Debug => 1,
+        LogLevel.Info => 2,
+        LogLevel.Warn => 3,
+        LogLevel.Error => 4,
+    }
+}
+
+/// True when level `l` is at or above `minimum` (for example Warn is at least Info).
+pub fn LogLevel.at_least(l: LogLevel, minimum: LogLevel) -> bool {
+    l.rank() >= minimum.rank()
+}
+
+/// Stable uppercase level name ("TRACE", "DEBUG", "INFO", "WARN", "ERROR").
+pub fn LogLevel.as_str(l: LogLevel) -> str {
+    match l {
+        LogLevel.Trace => "TRACE",
+        LogLevel.Debug => "DEBUG",
+        LogLevel.Info => "INFO",
+        LogLevel.Warn => "WARN",
+        LogLevel.Error => "ERROR",
+    }
+}
+
+/// Parses a level name case-insensitively ("trace", "DEBUG", "Info", ...).
+/// Returns None for unknown text.
+pub fn LogLevel.parse(text: str) -> Option<LogLevel> {
+    if std.text.eq_ignore_ascii_case(text, "trace") {
+        return Option.Some(LogLevel.Trace)
+    }
+    if std.text.eq_ignore_ascii_case(text, "debug") {
+        return Option.Some(LogLevel.Debug)
+    }
+    if std.text.eq_ignore_ascii_case(text, "info") {
+        return Option.Some(LogLevel.Info)
+    }
+    if std.text.eq_ignore_ascii_case(text, "warn") {
+        return Option.Some(LogLevel.Warn)
+    }
+    if std.text.eq_ignore_ascii_case(text, "error") {
+        return Option.Some(LogLevel.Error)
+    }
+    Option.None
+}
+
+/// One recorded log entry. `sequence` is a monotonic 1-based number assigned by Logger when
+/// the record is accepted (filtered calls do not consume a sequence number).
+pub struct LogRecord {
+    pub level: LogLevel,
+    pub category: str,
+    pub message: str,
+    pub sequence: u64,
+}
+
+/// Creates a log record with explicit fields (useful for direct LogSink use and tests).
+pub fn LogRecord.new(level: LogLevel, category: str, message: str, sequence: u64) -> LogRecord {
+    LogRecord { level, category: category.clone(), message: message.clone(), sequence }
+}
+
+/// In-memory log sink collecting records in insertion order. Unbounded: keeps every pushed
+/// record and drops none (filtering happens in Logger). Owns no host resources and performs
+/// no stdout/stderr/file I/O; runtime/CLI adapters can copy records to host outputs later.
+pub struct LogSink {
+    records: Vec<LogRecord>,
+}
+
+/// Creates an empty sink.
+pub fn LogSink.new() -> LogSink {
+    let records: Vec<LogRecord> = Vec.new()
+    LogSink { records }
+}
+
+/// Appends `record` to the sink, preserving insertion order.
+pub fn LogSink.push(mut s: LogSink, move record: LogRecord) {
+    s.records.push(move record)
+}
+
+/// Number of records currently held.
+pub fn LogSink.len(s: LogSink) -> u64 {
+    s.records.len()
+}
+
+/// Read-only view of all records in insertion order.
+pub fn LogSink.records(s: LogSink) -> [LogRecord] {
+    s.records.view_of()
+}
+
+/// Returns a copy of the record at `index`, or None when `index >= len`.
+pub fn LogSink.record(s: LogSink, index: u64) -> Option<LogRecord> {
+    match s.records.get_view(index) {
+        Option.Some(r) => Option.Some(LogRecord {
+            level: r.level,
+            category: r.category.clone(),
+            message: r.message.clone(),
+            sequence: r.sequence,
+        }),
+        Option.None => Option.None,
+    }
+}
+
+/// Number of records with exactly `level`.
+pub fn LogSink.count_at_level(s: LogSink, level: LogLevel) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < s.records.len() {
+        if s.records[i].level == level {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// Removes all records from the sink.
+pub fn LogSink.clear(mut s: LogSink) {
+    s.records.clear()
+}
+
+/// Filtering log front-end owning one in-memory LogSink, a minimum level and optional
+/// category allow/deny lists. No globals, no host calls, no stdout/stderr/file I/O.
+///
+/// Filtering rules for `log(level, category, message)`:
+/// 1. Levels below `min_level` are dropped; the rule applies uniformly to every level,
+///    including Error (with min_level = Warn, Info is dropped and Warn/Error kept; with
+///    min_level = Error, only Error is kept).
+/// 2. If the deny list contains `category`, the record is dropped (deny wins over allow).
+/// 3. If the allow list is non-empty, `category` must be in it; an empty allow list allows
+///    all categories except denied ones.
+///
+/// Accepted records are appended to the sink with consecutive sequence numbers starting at
+/// 1. Filtered calls return None and do not consume a sequence number.
+pub struct Logger {
+    sink: LogSink,
+    min_level: LogLevel,
+    allowed: Vec<str>,
+    denied: Vec<str>,
+    next_sequence: u64,
+}
+
+/// Creates a logger with the given minimum level, no category filters and an empty sink.
+pub fn Logger.new(min_level: LogLevel) -> Logger {
+    let allowed: Vec<str> = Vec.new()
+    let denied: Vec<str> = Vec.new()
+    Logger { sink: LogSink.new(), min_level, allowed, denied, next_sequence: 1 }
+}
+
+/// Current minimum enabled level.
+pub fn Logger.min_level(l: Logger) -> LogLevel {
+    l.min_level
+}
+
+/// Changes the minimum enabled level; existing records and the next sequence are unchanged.
+pub fn Logger.set_min_level(mut l: Logger, level: LogLevel) {
+    l.min_level = level
+}
+
+/// Adds `category` to the allow list (duplicates are ignored).
+pub fn Logger.allow_category(mut l: Logger, category: str) {
+    if !l.allowed.contains(category) {
+        l.allowed.push(category.clone())
+    }
+}
+
+/// Adds `category` to the deny list (duplicates are ignored); deny wins over allow.
+pub fn Logger.deny_category(mut l: Logger, category: str) {
+    if !l.denied.contains(category) {
+        l.denied.push(category.clone())
+    }
+}
+
+fn logger_category_allowed(l: Logger, category: str) -> bool {
+    if l.denied.contains(category) {
+        return false
+    }
+    if l.allowed.len() == 0 {
+        return true
+    }
+    l.allowed.contains(category)
+}
+
+/// Logs a message if it passes level and category filters. Returns the assigned monotonic
+/// sequence number when recorded, or None when filtered out.
+pub fn Logger.log(mut l: Logger, level: LogLevel, category: str, message: str) -> Option<u64> {
+    if !level.at_least(l.min_level) {
+        return Option.None
+    }
+    if !logger_category_allowed(l, category) {
+        return Option.None
+    }
+    let sequence = l.next_sequence
+    l.next_sequence += 1
+    l.sink.push(LogRecord.new(level, category, message, sequence))
+    Option.Some(sequence)
+}
+
+/// Logs at Trace level.
+pub fn Logger.trace(mut l: Logger, category: str, message: str) -> Option<u64> {
+    l.log(LogLevel.Trace, category, message)
+}
+
+/// Logs at Debug level.
+pub fn Logger.debug(mut l: Logger, category: str, message: str) -> Option<u64> {
+    l.log(LogLevel.Debug, category, message)
+}
+
+/// Logs at Info level.
+pub fn Logger.info(mut l: Logger, category: str, message: str) -> Option<u64> {
+    l.log(LogLevel.Info, category, message)
+}
+
+/// Logs at Warn level.
+pub fn Logger.warn(mut l: Logger, category: str, message: str) -> Option<u64> {
+    l.log(LogLevel.Warn, category, message)
+}
+
+/// Logs at Error level.
+pub fn Logger.error(mut l: Logger, category: str, message: str) -> Option<u64> {
+    l.log(LogLevel.Error, category, message)
+}
+
+/// Number of records currently held in the logger's sink.
+pub fn Logger.len(l: Logger) -> u64 {
+    l.sink.len()
+}
+
+/// Read-only view of all recorded entries in insertion order.
+pub fn Logger.records(l: Logger) -> [LogRecord] {
+    l.sink.records()
+}
+
+/// Returns a copy of the record at `index`, or None when `index >= len`.
+pub fn Logger.record(l: Logger, index: u64) -> Option<LogRecord> {
+    l.sink.record(index)
+}
+
+/// Number of recorded entries with exactly `level`.
+pub fn Logger.count_at_level(l: Logger, level: LogLevel) -> u64 {
+    l.sink.count_at_level(level)
+}
+
+/// Clears all recorded entries and resets sequence numbering to 1.
+/// The minimum level and category filters are preserved.
+pub fn Logger.clear(mut l: Logger) {
+    l.sink.clear()
+    l.next_sequence = 1
+}

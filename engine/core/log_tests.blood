@@ -1,0 +1,307 @@
+namespace core
+
+fn log_records_match(a: Logger, b: Logger) -> bool {
+    let ra = a.records()
+    let rb = b.records()
+    if ra.len() != rb.len() {
+        return false
+    }
+    let i = 0u64
+    while i < ra.len() {
+        if ra[i].level != rb[i].level {
+            return false
+        }
+        if ra[i].category != rb[i].category {
+            return false
+        }
+        if ra[i].message != rb[i].message {
+            return false
+        }
+        if ra[i].sequence != rb[i].sequence {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "log levels expose order, stable names and case-insensitive parsing" {
+    assert LogLevel.Trace.as_str() == "TRACE"
+    assert LogLevel.Debug.as_str() == "DEBUG"
+    assert LogLevel.Info.as_str() == "INFO"
+    assert LogLevel.Warn.as_str() == "WARN"
+    assert LogLevel.Error.as_str() == "ERROR"
+
+    assert LogLevel.Trace.rank() == 0
+    assert LogLevel.Debug.rank() == 1
+    assert LogLevel.Info.rank() == 2
+    assert LogLevel.Warn.rank() == 3
+    assert LogLevel.Error.rank() == 4
+
+    assert LogLevel.Info.at_least(LogLevel.Info)
+    assert LogLevel.Warn.at_least(LogLevel.Info)
+    assert LogLevel.Error.at_least(LogLevel.Trace)
+    assert !LogLevel.Debug.at_least(LogLevel.Info)
+    assert !LogLevel.Trace.at_least(LogLevel.Debug)
+    assert !LogLevel.Warn.at_least(LogLevel.Error)
+
+    if LogLevel.parse("trace") is .Some(l) {
+        assert l == LogLevel.Trace
+    } else {
+        assert false
+    }
+    if LogLevel.parse("DEBUG") is .Some(l) {
+        assert l == LogLevel.Debug
+    } else {
+        assert false
+    }
+    if LogLevel.parse("Info") is .Some(l) {
+        assert l == LogLevel.Info
+    } else {
+        assert false
+    }
+    if LogLevel.parse("WARN") is .Some(l) {
+        assert l == LogLevel.Warn
+    } else {
+        assert false
+    }
+    if LogLevel.parse("error") is .Some(l) {
+        assert l == LogLevel.Error
+    } else {
+        assert false
+    }
+    assert LogLevel.parse("verbose").is_none()
+    assert LogLevel.parse("").is_none()
+}
+
+test "log sink collects records in order and counts levels" {
+    let sink = LogSink.new()
+    assert sink.len() == 0
+    assert sink.records().len() == 0
+    assert sink.record(0).is_none()
+
+    sink.push(LogRecord.new(LogLevel.Info, "core", "started", 1))
+    sink.push(LogRecord.new(LogLevel.Warn, "render", "slow", 2))
+    sink.push(LogRecord.new(LogLevel.Info, "physics", "tick", 3))
+    assert sink.len() == 3
+    assert sink.count_at_level(LogLevel.Info) == 2
+    assert sink.count_at_level(LogLevel.Warn) == 1
+    assert sink.count_at_level(LogLevel.Error) == 0
+
+    let all = sink.records()
+    assert all.len() == 3
+    assert all[0].level == LogLevel.Info
+    assert all[0].category == "core"
+    assert all[0].message == "started"
+    assert all[0].sequence == 1
+    assert all[1].level == LogLevel.Warn
+    assert all[1].category == "render"
+    assert all[1].message == "slow"
+    assert all[1].sequence == 2
+    assert all[2].category == "physics"
+    assert all[2].message == "tick"
+    assert all[2].sequence == 3
+
+    if sink.record(1) is .Some(r) {
+        assert r.message == "slow"
+        assert r.sequence == 2
+    } else {
+        assert false
+    }
+    assert sink.record(3).is_none()
+
+    sink.clear()
+    assert sink.len() == 0
+    assert sink.count_at_level(LogLevel.Info) == 0
+    assert sink.records().len() == 0
+}
+
+test "logger filters by minimum level" {
+    let log = Logger.new(LogLevel.Info)
+    assert log.min_level() == LogLevel.Info
+    assert log.trace("core", "t").is_none()
+    assert log.debug("core", "d").is_none()
+    assert log.log(LogLevel.Trace, "core", "t2").is_none()
+    assert log.len() == 0
+
+    assert log.info("core", "i") is .Some(1)
+    assert log.warn("core", "w") is .Some(2)
+    assert log.error("core", "e") is .Some(3)
+    assert log.log(LogLevel.Debug, "core", "late debug").is_none()
+    assert log.len() == 3
+    assert log.count_at_level(LogLevel.Info) == 1
+    assert log.count_at_level(LogLevel.Warn) == 1
+    assert log.count_at_level(LogLevel.Error) == 1
+    assert log.count_at_level(LogLevel.Debug) == 0
+
+    let recs = log.records()
+    assert recs[0].level == LogLevel.Info
+    assert recs[0].message == "i"
+    assert recs[0].sequence == 1
+    assert recs[1].level == LogLevel.Warn
+    assert recs[1].message == "w"
+    assert recs[1].sequence == 2
+    assert recs[2].level == LogLevel.Error
+    assert recs[2].message == "e"
+    assert recs[2].sequence == 3
+
+    // The min-level rule applies uniformly: at min=Error only Error is recorded.
+    let strict = Logger.new(LogLevel.Error)
+    assert strict.trace("core", "t").is_none()
+    assert strict.debug("core", "d").is_none()
+    assert strict.info("core", "i").is_none()
+    assert strict.warn("core", "w").is_none()
+    assert strict.error("core", "e") is .Some(1)
+    assert strict.len() == 1
+    assert strict.records()[0].level == LogLevel.Error
+
+    // At min=Trace every level is recorded.
+    let verbose = Logger.new(LogLevel.Trace)
+    assert verbose.trace("core", "t") is .Some(1)
+    assert verbose.debug("core", "d") is .Some(2)
+    assert verbose.info("core", "i") is .Some(3)
+    assert verbose.warn("core", "w") is .Some(4)
+    assert verbose.error("core", "e") is .Some(5)
+    assert verbose.len() == 5
+
+    // Changing the minimum level affects later calls only.
+    strict.set_min_level(LogLevel.Warn)
+    assert strict.min_level() == LogLevel.Warn
+    assert strict.info("core", "i2").is_none()
+    assert strict.warn("core", "w2") is .Some(2)
+    assert strict.error("core", "e2") is .Some(3)
+    assert strict.len() == 3
+}
+
+test "logger category allow-list and deny-list filter deterministically" {
+    let filtered = Logger.new(LogLevel.Trace)
+    filtered.allow_category("render")
+    filtered.allow_category("physics")
+    filtered.allow_category("render")
+    assert filtered.info("audio", "dropped").is_none()
+    assert filtered.info("render", "kept") is .Some(1)
+    assert filtered.warn("physics", "kept") is .Some(2)
+    assert filtered.debug("audio", "dropped").is_none()
+    assert filtered.info("render", "kept2") is .Some(3)
+    assert filtered.len() == 3
+    let recs = filtered.records()
+    assert recs[0].category == "render"
+    assert recs[0].sequence == 1
+    assert recs[1].category == "physics"
+    assert recs[1].sequence == 2
+    assert recs[2].category == "render"
+    assert recs[2].sequence == 3
+
+    let quiet = Logger.new(LogLevel.Info)
+    quiet.deny_category("noisy")
+    quiet.deny_category("noisy")
+    assert quiet.info("noisy", "dropped").is_none()
+    assert quiet.warn("noisy", "dropped").is_none()
+    assert quiet.error("noisy", "dropped").is_none()
+    assert quiet.info("render", "kept") is .Some(1)
+    assert quiet.warn("other", "kept") is .Some(2)
+    assert quiet.len() == 2
+    if quiet.record(0) is .Some(r) {
+        assert r.category == "render"
+        assert r.message == "kept"
+        assert r.sequence == 1
+    } else {
+        assert false
+    }
+
+    let both = Logger.new(LogLevel.Info)
+    both.allow_category("render")
+    both.deny_category("render")
+    both.allow_category("physics")
+    both.deny_category("audio")
+    assert both.info("render", "dropped by deny").is_none()
+    assert both.info("physics", "kept") is .Some(1)
+    assert both.info("audio", "dropped by deny").is_none()
+    assert both.info("input", "not in allow list").is_none()
+    assert both.len() == 1
+    assert both.records()[0].category == "physics"
+}
+
+test "logger assigns monotonic sequence numbers across interleaved categories" {
+    let log = Logger.new(LogLevel.Debug)
+    log.allow_category("render")
+    log.allow_category("physics")
+    log.allow_category("core")
+    assert log.debug("render", "r1") is .Some(1)
+    assert log.info("physics", "p1") is .Some(2)
+    assert log.warn("core", "c1") is .Some(3)
+    assert log.error("render", "r2") is .Some(4)
+    assert log.trace("core", "filtered level").is_none()
+    assert log.info("audio", "filtered category").is_none()
+    assert log.info("physics", "p2") is .Some(5)
+
+    let recs = log.records()
+    assert recs.len() == 5
+    assert recs[0].level == LogLevel.Debug
+    assert recs[0].category == "render"
+    assert recs[0].message == "r1"
+    assert recs[0].sequence == 1
+    assert recs[1].level == LogLevel.Info
+    assert recs[1].category == "physics"
+    assert recs[1].message == "p1"
+    assert recs[1].sequence == 2
+    assert recs[2].level == LogLevel.Warn
+    assert recs[2].category == "core"
+    assert recs[2].message == "c1"
+    assert recs[2].sequence == 3
+    assert recs[3].level == LogLevel.Error
+    assert recs[3].category == "render"
+    assert recs[3].message == "r2"
+    assert recs[3].sequence == 4
+    assert recs[4].level == LogLevel.Info
+    assert recs[4].category == "physics"
+    assert recs[4].message == "p2"
+    assert recs[4].sequence == 5
+}
+
+test "logger clear resets records and sequence but preserves filters" {
+    let log = Logger.new(LogLevel.Warn)
+    log.allow_category("render")
+    assert log.warn("render", "first") is .Some(1)
+    assert log.error("render", "second") is .Some(2)
+    assert log.info("render", "filtered").is_none()
+
+    log.clear()
+    assert log.len() == 0
+    assert log.records().len() == 0
+    assert log.count_at_level(LogLevel.Warn) == 0
+    assert log.record(0).is_none()
+    assert log.min_level() == LogLevel.Warn
+
+    assert log.warn("render", "after clear") is .Some(1)
+    assert log.warn("core", "still filtered").is_none()
+    assert log.len() == 1
+    assert log.records()[0].sequence == 1
+    assert log.records()[0].message == "after clear"
+}
+
+test "logging is deterministic for identical call sequences" {
+    let a = Logger.new(LogLevel.Info)
+    let b = Logger.new(LogLevel.Info)
+    a.allow_category("render")
+    b.allow_category("render")
+    a.allow_category("physics")
+    b.allow_category("physics")
+    a.deny_category("render")
+    b.deny_category("render")
+
+    assert a.info("render", "x").is_none()
+    assert b.info("render", "x").is_none()
+    assert a.info("physics", "p1") is .Some(1)
+    assert b.info("physics", "p1") is .Some(1)
+    assert a.warn("audio", "a1").is_none()
+    assert b.warn("audio", "a1").is_none()
+    assert a.error("physics", "p2") is .Some(2)
+    assert b.error("physics", "p2") is .Some(2)
+    assert a.debug("physics", "low").is_none()
+    assert b.debug("physics", "low").is_none()
+    assert a.warn("physics", "p3") is .Some(3)
+    assert b.warn("physics", "p3") is .Some(3)
+    assert a.len() == b.len()
+    assert log_records_match(a, b)
+}

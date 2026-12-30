@@ -54,6 +54,15 @@ pub struct BufferDesc {
     pub debug_name: str = "",
 }
 
+/// Stored payload metadata and upload counters for a live buffer slot.
+@derive(Copy, Eq, Show)
+pub struct BufferInfo {
+    pub size: u64,
+    pub usage: BufferUsage,
+    pub writes: u64,
+    pub bytes_written: u64,
+}
+
 @derive(Copy, Eq, Hash, Show)
 pub enum TextureFormat {
     Rgba8Unorm,
@@ -71,6 +80,16 @@ pub struct TextureDesc {
     pub format: TextureFormat
     pub sampled: bool = true,
     pub debug_name: str = "",
+}
+
+/// Stored payload metadata and upload counters for a live texture slot.
+@derive(Copy, Eq, Show)
+pub struct TextureInfo {
+    pub width: u32,
+    pub height: u32,
+    pub format: TextureFormat,
+    pub writes: u64,
+    pub bytes_written: u64,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -182,6 +201,22 @@ pub struct Viewport {
     pub height: u32,
 }
 
+/// Index element width for `bind_index_buffer` / indexed draws.
+@derive(Copy, Eq, Hash, Show)
+pub enum IndexType {
+    U16,
+    U32,
+}
+
+/// Maximum bytes accepted by a single `Frame.push_uniform_data` call in this slice.
+pub const MAX_PUSH_UNIFORM_BYTES: u32 = 128
+
+/// Push-constant slots accepted per shader stage (`0 .. MAX_UNIFORM_SLOTS - 1`).
+pub const MAX_UNIFORM_SLOTS: u32 = 4
+
+/// Texture/sampler binding slots accepted per shader stage (`0 .. MAX_TEXTURE_SLOTS - 1`).
+pub const MAX_TEXTURE_SLOTS: u32 = 8
+
 @derive(Copy, Show)
 pub struct Color {
     pub r: f32,
@@ -219,6 +254,13 @@ pub struct RenderStats {
     pub draws: u64,
     pub vertices: u64,
     pub indices: u64,
+    pub buffer_writes: u64,
+    pub buffer_write_bytes: u64,
+    pub texture_writes: u64,
+    pub texture_write_bytes: u64,
+    pub uniform_pushes: u64,
+    pub uniform_push_bytes: u64,
+    pub texture_binds: u64,
     pub buffers: ResourceCounts,
     pub textures: ResourceCounts,
     pub samplers: ResourceCounts,
@@ -228,7 +270,9 @@ pub struct RenderStats {
     pub leaked_resources: u32,
 }
 
-/// Recorded pass summary. `first_draw`/`draw_count` index into the frame's flat draw list.
+/// Recorded pass summary. `first_draw`/`draw_count`, `first_uniform`/`uniform_count` and
+/// `first_texture`/`texture_count` index into the frame's flat draw, uniform-push and
+/// texture-binding lists.
 @derive(Copy, Show)
 pub struct PassRecord {
     pub clear_color: Option<Color>,
@@ -236,20 +280,48 @@ pub struct PassRecord {
     pub viewport: Viewport,
     pub first_draw: u32,
     pub draw_count: u32,
+    pub first_uniform: u32,
+    pub uniform_count: u32,
+    pub first_texture: u32,
+    pub texture_count: u32,
 }
 
 /// Recorded draw command as seen by the null backend.
-@derive(Copy, Eq, Show)
+/// `texture`/`sampler` snapshot the most recent `bind_texture` in the pass at draw time;
+/// `index_type` is set for indexed draws only.
+@derive(Eq, Show)
 pub struct DrawRecord {
     pub pipeline: core.Handle<PipelineTag>,
     pub vertex_buffer: Option<core.Handle<BufferTag>>,
     pub vertex_offset: u64,
     pub index_buffer: Option<core.Handle<BufferTag>>,
     pub index_offset: u64,
+    pub index_type: Option<IndexType>,
+    pub texture: Option<core.Handle<TextureTag>>,
+    pub sampler: Option<core.Handle<SamplerTag>>,
     pub indexed: bool,
     pub vertex_count: u32,
     pub index_count: u32,
     pub instance_count: u32,
+}
+
+/// Recorded push-constant upload: `stage`/`slot` plus the byte range in the frame's
+/// uniform payload (`offset`, `size`).
+@derive(Copy, Eq, Show)
+pub struct UniformPushRecord {
+    pub stage: ShaderStage,
+    pub slot: u32,
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// Recorded texture/sampler binding at a shader stage and slot.
+@derive(Copy, Eq, Show)
+pub struct TextureBindingRecord {
+    pub stage: ShaderStage,
+    pub slot: u32,
+    pub texture: core.Handle<TextureTag>,
+    pub sampler: core.Handle<SamplerTag>,
 }
 
 /// Recorded frame summary kept by the device for headless inspection.
@@ -258,6 +330,9 @@ pub struct FrameRecord {
     height: u32,
     passes: Vec<PassRecord>,
     draws: Vec<DrawRecord>,
+    uniforms: Vec<UniformPushRecord>,
+    uniform_payload: Vec<u8>,
+    bindings: Vec<TextureBindingRecord>,
 }
 
 pub fn FrameRecord.width(r: FrameRecord) -> u32 {
@@ -289,5 +364,45 @@ pub fn FrameRecord.draw(r: FrameRecord, index: u32) -> Option<DrawRecord> {
     if i >= r.draws.len() {
         return Option.None
     }
-    Option.Some(r.draws[i])
+    Option.Some(r.draws[i].clone())
+}
+
+pub fn FrameRecord.uniform_count(r: FrameRecord) -> u32 {
+    r.uniforms.len().to_u32()
+}
+
+pub fn FrameRecord.uniform(r: FrameRecord, index: u32) -> Option<UniformPushRecord> {
+    let i = index.to_u64()
+    if i >= r.uniforms.len() {
+        return Option.None
+    }
+    Option.Some(r.uniforms[i])
+}
+
+/// Copy of the raw bytes pushed by uniform push `index`; `None` for an out-of-range index.
+pub fn FrameRecord.uniform_data(r: FrameRecord, index: u32) -> Option<Vec<u8>> {
+    let i = index.to_u64()
+    if i >= r.uniforms.len() {
+        return Option.None
+    }
+    let u = r.uniforms[i]
+    let start = u.offset.to_u64()
+    let size = u.size.to_u64()
+    let out: Vec<u8> = Vec.new()
+    for k in 0..size {
+        out.push(r.uniform_payload[start + k])
+    }
+    Option.Some(out)
+}
+
+pub fn FrameRecord.binding_count(r: FrameRecord) -> u32 {
+    r.bindings.len().to_u32()
+}
+
+pub fn FrameRecord.binding(r: FrameRecord, index: u32) -> Option<TextureBindingRecord> {
+    let i = index.to_u64()
+    if i >= r.bindings.len() {
+        return Option.None
+    }
+    Option.Some(r.bindings[i])
 }

@@ -1,0 +1,230 @@
+namespace core
+
+fn engine_validate_error(cfg: EngineConfig) -> Error {
+    try {
+        cfg.validate()?
+        Error.new(ErrorCode.NotFound, "expected validation failure did not happen")
+    } catch { e => e }
+}
+
+fn expect_invalid_field(cfg: EngineConfig, field: str) {
+    let err = engine_validate_error(cfg)
+    assert err.code == ErrorCode.InvalidArgument
+    assert err.message.len() > 0
+    assert err.suggestion.is_some()
+    if err.context.field is .Some(f) {
+        assert f == field
+    } else {
+        assert false
+    }
+}
+
+fn repeated_a(doublings: u32) -> str {
+    let s = "aaaaaaaa"
+    let i = 0u32
+    while i < doublings {
+        s = std.text.concat(s, s)
+        i += 1
+    }
+    s
+}
+
+test "engine config defaults are valid and aligned with core constants" {
+    let cfg = EngineConfig.defaults()
+    cfg.validate()?
+    assert cfg.app_name == "BloodEngine"
+    assert cfg.app_name == DEFAULT_APP_NAME
+    assert cfg.headless
+    assert cfg.headless == DEFAULT_HEADLESS
+    assert cfg.title == "BloodEngine"
+    assert cfg.title == DEFAULT_WINDOW_TITLE
+    assert cfg.window_width == 1280
+    assert cfg.window_width == DEFAULT_WINDOW_WIDTH
+    assert cfg.window_height == 720
+    assert cfg.window_height == DEFAULT_WINDOW_HEIGHT
+    assert cfg.fixed_hz == DEFAULT_FIXED_HZ
+    assert cfg.fixed_hz == 60
+    assert cfg.max_catch_up == DEFAULT_MAX_CATCH_UP
+    assert cfg.max_catch_up == 8
+    assert cfg.max_frame_delta_seconds == DEFAULT_MAX_FRAME_DELTA_SECONDS
+    assert cfg.max_frame_delta_seconds == 0.25
+    assert cfg.asset_root == "assets"
+    assert cfg.asset_root == DEFAULT_ASSET_ROOT
+    assert cfg.log_level == LogLevel.Info
+    assert cfg.log_level == DEFAULT_LOG_LEVEL
+
+    // Default fixed-step settings are accepted by FixedStep unchanged.
+    let scheduler = FixedStep.new(cfg.fixed_hz, cfg.max_frame_delta_seconds, cfg.max_catch_up)?
+    assert scheduler.hz() == cfg.fixed_hz
+    assert scheduler.max_catch_up() == cfg.max_catch_up
+}
+
+test "engine config accepts valid overrides and boundary values" {
+    let cfg = EngineConfig.defaults()
+    cfg.app_name = "MyGame"
+    cfg.headless = false
+    cfg.title = "My Game Window"
+    cfg.window_width = 1920
+    cfg.window_height = 1080
+    cfg.fixed_hz = 120
+    cfg.max_catch_up = 12
+    cfg.max_frame_delta_seconds = 0.5
+    cfg.asset_root = "content"
+    cfg.log_level = LogLevel.Debug
+    cfg.validate()?
+
+    let min_cfg = EngineConfig.defaults()
+    min_cfg.window_width = MIN_WINDOW_DIMENSION
+    min_cfg.window_height = MIN_WINDOW_DIMENSION
+    min_cfg.fixed_hz = 1
+    min_cfg.max_catch_up = 1
+    min_cfg.max_frame_delta_seconds = 0.001
+    min_cfg.log_level = LogLevel.Trace
+    min_cfg.validate()?
+
+    let max_cfg = EngineConfig.defaults()
+    max_cfg.window_width = MAX_WINDOW_DIMENSION
+    max_cfg.window_height = MAX_WINDOW_DIMENSION
+    max_cfg.fixed_hz = MAX_FIXED_HZ
+    max_cfg.max_catch_up = MAX_CONFIG_CATCH_UP
+    max_cfg.max_frame_delta_seconds = MAX_FRAME_DELTA_LIMIT_SECONDS
+    max_cfg.log_level = LogLevel.Error
+    max_cfg.validate()?
+
+    let limits = EngineConfig.defaults()
+    let long_name = repeated_a(3)
+    let long_title = repeated_a(4)
+    let long_root = repeated_a(5)
+    assert long_name.len() == MAX_APP_NAME_LEN
+    assert long_title.len() == MAX_WINDOW_TITLE_LEN
+    assert long_root.len() == MAX_ASSET_ROOT_LEN
+    limits.app_name = long_name
+    limits.title = long_title
+    limits.asset_root = long_root
+    limits.validate()?
+}
+
+test "engine config rejects invalid names and asset root" {
+    let app_empty = EngineConfig.defaults()
+    app_empty.app_name = ""
+    expect_invalid_field(app_empty, "app_name")
+
+    let app_spaces = EngineConfig.defaults()
+    app_spaces.app_name = "   "
+    expect_invalid_field(app_spaces, "app_name")
+
+    let app_long = EngineConfig.defaults()
+    app_long.app_name = std.text.concat(repeated_a(3), "a")
+    assert app_long.app_name.len() == MAX_APP_NAME_LEN + 1
+    expect_invalid_field(app_long, "app_name")
+
+    let title_empty = EngineConfig.defaults()
+    title_empty.title = ""
+    expect_invalid_field(title_empty, "title")
+
+    let title_spaces = EngineConfig.defaults()
+    title_spaces.title = " \t "
+    expect_invalid_field(title_spaces, "title")
+
+    let title_long = EngineConfig.defaults()
+    title_long.title = std.text.concat(repeated_a(4), "a")
+    assert title_long.title.len() == MAX_WINDOW_TITLE_LEN + 1
+    expect_invalid_field(title_long, "title")
+
+    let root_empty = EngineConfig.defaults()
+    root_empty.asset_root = ""
+    expect_invalid_field(root_empty, "asset_root")
+
+    let root_spaces = EngineConfig.defaults()
+    root_spaces.asset_root = "   "
+    expect_invalid_field(root_spaces, "asset_root")
+
+    let root_long = EngineConfig.defaults()
+    root_long.asset_root = std.text.concat(repeated_a(5), "a")
+    assert root_long.asset_root.len() == MAX_ASSET_ROOT_LEN + 1
+    expect_invalid_field(root_long, "asset_root")
+}
+
+test "engine config rejects invalid dimensions, timing and catch-up" {
+    let width_zero = EngineConfig.defaults()
+    width_zero.window_width = 0
+    expect_invalid_field(width_zero, "window_width")
+
+    let width_huge = EngineConfig.defaults()
+    width_huge.window_width = MAX_WINDOW_DIMENSION + 1
+    expect_invalid_field(width_huge, "window_width")
+
+    let height_zero = EngineConfig.defaults()
+    height_zero.window_height = 0
+    expect_invalid_field(height_zero, "window_height")
+
+    let height_huge = EngineConfig.defaults()
+    height_huge.window_height = MAX_WINDOW_DIMENSION + 1
+    expect_invalid_field(height_huge, "window_height")
+
+    let hz_zero = EngineConfig.defaults()
+    hz_zero.fixed_hz = 0
+    expect_invalid_field(hz_zero, "fixed_hz")
+
+    let hz_huge = EngineConfig.defaults()
+    hz_huge.fixed_hz = MAX_FIXED_HZ + 1
+    expect_invalid_field(hz_huge, "fixed_hz")
+
+    let catch_zero = EngineConfig.defaults()
+    catch_zero.max_catch_up = 0
+    expect_invalid_field(catch_zero, "max_catch_up")
+
+    let catch_huge = EngineConfig.defaults()
+    catch_huge.max_catch_up = MAX_CONFIG_CATCH_UP + 1
+    expect_invalid_field(catch_huge, "max_catch_up")
+
+    let delta_zero = EngineConfig.defaults()
+    delta_zero.max_frame_delta_seconds = 0.0
+    expect_invalid_field(delta_zero, "max_frame_delta_seconds")
+
+    let delta_negative = EngineConfig.defaults()
+    delta_negative.max_frame_delta_seconds = -0.1
+    expect_invalid_field(delta_negative, "max_frame_delta_seconds")
+
+    let delta_nan = EngineConfig.defaults()
+    delta_nan.max_frame_delta_seconds = std.f64.NAN
+    expect_invalid_field(delta_nan, "max_frame_delta_seconds")
+
+    let delta_inf = EngineConfig.defaults()
+    delta_inf.max_frame_delta_seconds = std.f64.INFINITY
+    expect_invalid_field(delta_inf, "max_frame_delta_seconds")
+
+    let delta_neg_inf = EngineConfig.defaults()
+    delta_neg_inf.max_frame_delta_seconds = std.f64.NEG_INFINITY
+    expect_invalid_field(delta_neg_inf, "max_frame_delta_seconds")
+
+    let delta_huge = EngineConfig.defaults()
+    delta_huge.max_frame_delta_seconds = MAX_FRAME_DELTA_LIMIT_SECONDS + 1.0
+    expect_invalid_field(delta_huge, "max_frame_delta_seconds")
+}
+
+test "engine config validation never clamps or mutates values" {
+    let cfg = EngineConfig.defaults()
+    cfg.app_name = ""
+    cfg.window_width = 0
+    cfg.fixed_hz = 0
+    cfg.max_catch_up = 0
+    cfg.max_frame_delta_seconds = -5.0
+
+    let err = engine_validate_error(cfg)
+    assert err.code == ErrorCode.InvalidArgument
+    assert err.context.field is .Some("app_name")
+    assert cfg.app_name == ""
+    assert cfg.window_width == 0
+    assert cfg.fixed_hz == 0
+    assert cfg.max_catch_up == 0
+    assert cfg.max_frame_delta_seconds == -5.0
+
+    // Fixing the first field exposes the next failure; nothing was clamped along the way.
+    cfg.app_name = "Fixed"
+    let err2 = engine_validate_error(cfg)
+    assert err2.code == ErrorCode.InvalidArgument
+    assert err2.context.field is .Some("window_width")
+    assert cfg.window_width == 0
+    assert cfg.fixed_hz == 0
+}
