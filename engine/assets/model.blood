@@ -1,0 +1,124 @@
+namespace assets
+
+/// Asset manifest JSON format version written by [[serialize_manifest]] and accepted by
+/// [[parse_manifest]].
+pub const FORMAT_VERSION: u64 = 1
+
+/// Maximum stable logical asset id length in bytes.
+pub const MAX_ASSET_ID_LEN: u64 = 64
+
+/// Maximum relative source path length in bytes.
+pub const MAX_SOURCE_PATH_LEN: u64 = 512
+
+/// Asset types supported by manifest v1. JSON type names are exact lowercase strings.
+@derive(Copy, Eq, Hash, Show)
+pub enum AssetType {
+    Image,
+    Audio,
+    Model,
+    Material,
+    Font,
+}
+
+/// Stable lowercase manifest name of the asset type ("image", "audio", "model",
+/// "material", "font").
+pub fn AssetType.as_str(t: AssetType) -> str {
+    match t {
+        AssetType.Image => "image",
+        AssetType.Audio => "audio",
+        AssetType.Model => "model",
+        AssetType.Material => "material",
+        AssetType.Font => "font",
+    }
+}
+
+/// Parses an exact lowercase asset type name; returns None for unknown or differently
+/// cased text.
+pub fn AssetType.parse(text: str) -> Option<AssetType> {
+    if text == "image" {
+        return Option.Some(AssetType.Image)
+    }
+    if text == "audio" {
+        return Option.Some(AssetType.Audio)
+    }
+    if text == "model" {
+        return Option.Some(AssetType.Model)
+    }
+    if text == "material" {
+        return Option.Some(AssetType.Material)
+    }
+    if text == "font" {
+        return Option.Some(AssetType.Font)
+    }
+    Option.None
+}
+
+/// Comma-separated source extensions (without dots) accepted for this asset type.
+pub fn AssetType.extensions(t: AssetType) -> str {
+    match t {
+        AssetType.Image => "png, jpg, jpeg",
+        AssetType.Audio => "wav, ogg",
+        AssetType.Model => "gltf, glb",
+        AssetType.Material => "json",
+        AssetType.Font => "ttf, otf",
+    }
+}
+
+/// True when `extension` (without a leading dot, compared ASCII case-insensitively) is
+/// accepted for this asset type.
+pub fn AssetType.accepts_extension(t: AssetType, extension: str) -> bool {
+    match t {
+        AssetType.Image => std.text.eq_ignore_ascii_case(extension, "png")
+            || std.text.eq_ignore_ascii_case(extension, "jpg")
+            || std.text.eq_ignore_ascii_case(extension, "jpeg"),
+        AssetType.Audio => std.text.eq_ignore_ascii_case(extension, "wav")
+            || std.text.eq_ignore_ascii_case(extension, "ogg"),
+        AssetType.Model => std.text.eq_ignore_ascii_case(extension, "gltf")
+            || std.text.eq_ignore_ascii_case(extension, "glb"),
+        AssetType.Material => std.text.eq_ignore_ascii_case(extension, "json"),
+        AssetType.Font => std.text.eq_ignore_ascii_case(extension, "ttf")
+            || std.text.eq_ignore_ascii_case(extension, "otf"),
+    }
+}
+
+/// One manifest entry mapping a stable logical asset id to a relative source path.
+pub struct AssetEntry {
+    pub id: str,
+    pub asset_type: AssetType,
+    pub source: str,
+}
+
+/// Creates a manifest entry referencing logical id `id` of type `asset_type` at relative
+/// source path `source`.
+pub fn AssetEntry.new(id: str, asset_type: AssetType, source: str) -> AssetEntry {
+    AssetEntry { id: id.clone(), asset_type, source: source.clone() }
+}
+
+/// Versioned asset manifest data model. Parsing preserves input asset order; serialization
+/// emits assets sorted by ascending id.
+pub struct AssetManifest {
+    pub assets: Vec<AssetEntry>,
+}
+
+/// Creates an empty manifest.
+pub fn AssetManifest.new() -> AssetManifest {
+    let assets: Vec<AssetEntry> = Vec.new()
+    AssetManifest { assets }
+}
+
+/// Parsing policy for unknown root and asset fields.
+/// Default (`strict: false`) ignores them and records warnings; strict mode rejects them.
+@derive(Copy)
+pub struct ParseOptions {
+    pub strict: bool = false,
+}
+
+/// Result of a parse: the manifest plus one warning per ignored unknown field.
+pub struct ParseOutcome {
+    pub manifest: AssetManifest,
+    pub warnings: Vec<core.Error>,
+}
+
+fn copy_entry(e: AssetEntry) -> AssetEntry {
+    AssetEntry { id: e.id.clone(), asset_type: e.asset_type, source: e.source.clone() }
+}

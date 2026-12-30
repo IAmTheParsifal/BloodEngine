@@ -1,0 +1,1048 @@
+namespace input
+
+fn expected_failure() -> core.Error {
+    core.Error.new(core.ErrorCode.NotFound, "expected failure did not happen")
+}
+
+fn assert_field(e: core.Error, field: str) {
+    if e.context.field is .Some(f) {
+        assert f == field
+    } else {
+        assert false
+    }
+}
+
+fn key_event(key: platform.KeyCode, pressed: bool) -> platform.PlatformEvent {
+    platform.PlatformEvent.KeyChanged { key, pressed, repeat: false }
+}
+
+fn key_repeat_event(key: platform.KeyCode) -> platform.PlatformEvent {
+    platform.PlatformEvent.KeyChanged { key, pressed: true, repeat: true }
+}
+
+fn focus_event(focused: bool) -> platform.PlatformEvent {
+    platform.PlatformEvent.WindowFocusChanged {
+        window: platform.WindowHandle.new(0, 1),
+        focused,
+    }
+}
+
+fn pad(id: u32) -> platform.GamepadId {
+    platform.GamepadId.new(id)
+}
+
+fn ev(event: platform.PlatformEvent) -> Vec<platform.PlatformEvent> {
+    let events: Vec<platform.PlatformEvent> = Vec.new()
+    events.push(event)
+    events
+}
+
+fn frame(mut input: Input, events: Vec<platform.PlatformEvent>) {
+    input.begin_frame()
+    let i = 0u64
+    while i < events.len() {
+        input.apply_event(events[i])
+        i += 1
+    }
+    input.end_frame()
+}
+
+fn apply_one(mut input: Input, event: platform.PlatformEvent) {
+    frame(mut input, ev(event))
+}
+
+test "input keyboard tracks down, pressed, held, released and ignores repeats" {
+    let input = Input.new()
+    assert input.focused()
+    assert !input.key_down(platform.KeyCode.W)
+    assert !input.key_pressed(platform.KeyCode.W)
+    assert !input.key_released(platform.KeyCode.W)
+
+    // Zero fixed steps: held updates immediately, pressed edge waits for a fixed step.
+    apply_one(mut input, key_event(platform.KeyCode.W, true))
+    assert input.key_down(platform.KeyCode.W)
+    assert !input.key_pressed(platform.KeyCode.W)
+
+    input.begin_fixed_step()
+    assert input.key_pressed(platform.KeyCode.W)
+    assert input.key_down(platform.KeyCode.W)
+    assert !input.key_released(platform.KeyCode.W)
+    // Same fixed-step snapshot stays stable across repeated queries.
+    assert input.key_pressed(platform.KeyCode.W)
+    assert input.key_down(platform.KeyCode.W)
+
+    // Catch-up step in the same frame sees held state only.
+    input.begin_fixed_step()
+    assert !input.key_pressed(platform.KeyCode.W)
+    assert input.key_down(platform.KeyCode.W)
+    assert !input.key_released(platform.KeyCode.W)
+
+    // Repeat events and duplicate presses never re-trigger pressed.
+    apply_one(mut input, key_repeat_event(platform.KeyCode.W))
+    apply_one(mut input, key_event(platform.KeyCode.W, true))
+    assert input.key_down(platform.KeyCode.W)
+    input.begin_fixed_step()
+    assert !input.key_pressed(platform.KeyCode.W)
+    assert input.key_down(platform.KeyCode.W)
+
+    // Release produces one released edge on the next consumed fixed step.
+    apply_one(mut input, key_event(platform.KeyCode.W, false))
+    assert !input.key_down(platform.KeyCode.W)
+    assert !input.key_released(platform.KeyCode.W)
+    input.begin_fixed_step()
+    assert input.key_released(platform.KeyCode.W)
+    assert !input.key_down(platform.KeyCode.W)
+    assert !input.key_pressed(platform.KeyCode.W)
+    input.begin_fixed_step()
+    assert !input.key_released(platform.KeyCode.W)
+
+    // Release without press and Unknown key events are ignored.
+    apply_one(mut input, key_event(platform.KeyCode.W, false))
+    input.begin_fixed_step()
+    assert !input.key_released(platform.KeyCode.W)
+    apply_one(mut input, key_event(platform.KeyCode.Unknown, true))
+    input.begin_fixed_step()
+    assert !input.key_down(platform.KeyCode.Unknown)
+    assert !input.key_pressed(platform.KeyCode.Unknown)
+
+    // Multiple keys track independently and can be pressed/released in one frame.
+    let both: Vec<platform.PlatformEvent> = Vec.new()
+    both.push(key_event(platform.KeyCode.A, true))
+    both.push(key_event(platform.KeyCode.S, true))
+    frame(mut input, both)
+    input.begin_fixed_step()
+    assert input.key_down(platform.KeyCode.A)
+    assert input.key_pressed(platform.KeyCode.A)
+    assert input.key_down(platform.KeyCode.S)
+    assert input.key_pressed(platform.KeyCode.S)
+
+    frame(mut input, ev(key_event(platform.KeyCode.A, false)))
+    input.begin_fixed_step()
+    assert !input.key_down(platform.KeyCode.A)
+    assert input.key_released(platform.KeyCode.A)
+    assert input.key_down(platform.KeyCode.S)
+    assert !input.key_pressed(platform.KeyCode.S)
+    assert !input.key_released(platform.KeyCode.S)
+}
+
+test "input mouse tracks position, frame delta, wheel and buttons" {
+    let input = Input.new()
+    let (px, py) = input.mouse_position()
+    assert px == 0.0 && py == 0.0
+    let (dx0, dy0) = input.mouse_delta()
+    assert dx0 == 0.0 && dy0 == 0.0
+
+    let events: Vec<platform.PlatformEvent> = Vec.new()
+    events.push(platform.PlatformEvent.MouseMoved { x: 10.0, y: 20.0, dx: 1.5, dy: -2.0 })
+    events.push(platform.PlatformEvent.MouseMoved { x: 12.0, y: 18.0, dx: 2.5, dy: 1.0 })
+    events.push(platform.PlatformEvent.MouseWheel { delta_x: 0.5, delta_y: 1.0 })
+    events.push(platform.PlatformEvent.MouseWheel { delta_x: 0.0, delta_y: 2.0 })
+    events.push(platform.PlatformEvent.MouseButtonChanged {
+        button: platform.MouseButton.Left,
+        pressed: true,
+        x: 13.0,
+        y: 17.0,
+    })
+    frame(mut input, events)
+
+    let (px1, py1) = input.mouse_position()
+    assert px1 == 13.0 && py1 == 17.0
+    let (dx1, dy1) = input.mouse_delta()
+    assert dx1 == 4.0 && dy1 == -1.0
+    let (wx1, wy1) = input.wheel_delta()
+    assert wx1 == 0.5 && wy1 == 3.0
+    assert input.mouse_button_down(platform.MouseButton.Left)
+    assert input.mouse_button_down(platform.MouseButton.Right) == false
+    assert !input.mouse_button_pressed(platform.MouseButton.Left)
+
+    input.begin_fixed_step()
+    assert input.mouse_button_pressed(platform.MouseButton.Left)
+    assert input.mouse_button_down(platform.MouseButton.Left)
+    assert !input.mouse_button_released(platform.MouseButton.Left)
+    input.begin_fixed_step()
+    assert !input.mouse_button_pressed(platform.MouseButton.Left)
+    assert input.mouse_button_down(platform.MouseButton.Left)
+
+    // Per-frame delta and wheel reset on the next begin_frame; position persists.
+    apply_one(mut input, platform.PlatformEvent.MouseMoved { x: 14.0, y: 16.0, dx: 0.25, dy: -0.5 })
+    let (px2, py2) = input.mouse_position()
+    assert px2 == 14.0 && py2 == 16.0
+    let (dx2, dy2) = input.mouse_delta()
+    assert dx2 == 0.25 && dy2 == -0.5
+    let (wx2, wy2) = input.wheel_delta()
+    assert wx2 == 0.0 && wy2 == 0.0
+
+    // Release left and press right in the same frame; Unknown button is ignored.
+    let buttons: Vec<platform.PlatformEvent> = Vec.new()
+    buttons.push(platform.PlatformEvent.MouseButtonChanged {
+        button: platform.MouseButton.Left,
+        pressed: false,
+        x: 14.0,
+        y: 16.0,
+    })
+    buttons.push(platform.PlatformEvent.MouseButtonChanged {
+        button: platform.MouseButton.Right,
+        pressed: true,
+        x: 15.0,
+        y: 15.0,
+    })
+    buttons.push(platform.PlatformEvent.MouseButtonChanged {
+        button: platform.MouseButton.Unknown,
+        pressed: true,
+        x: 15.0,
+        y: 15.0,
+    })
+    frame(mut input, buttons)
+    assert !input.mouse_button_down(platform.MouseButton.Left)
+    assert input.mouse_button_down(platform.MouseButton.Right)
+    assert !input.mouse_button_down(platform.MouseButton.Unknown)
+    let (px3, py3) = input.mouse_position()
+    assert px3 == 15.0 && py3 == 15.0
+    input.begin_fixed_step()
+    assert input.mouse_button_released(platform.MouseButton.Left)
+    assert !input.mouse_button_down(platform.MouseButton.Left)
+    assert input.mouse_button_pressed(platform.MouseButton.Right)
+    assert input.mouse_button_down(platform.MouseButton.Right)
+    assert !input.mouse_button_pressed(platform.MouseButton.Unknown)
+
+    // Non-finite motion/position payloads are ignored.
+    apply_one(mut input, platform.PlatformEvent.MouseMoved {
+        x: std.f32.NAN,
+        y: 20.0,
+        dx: std.f32.NAN,
+        dy: 1.0,
+    })
+    let (px4, py4) = input.mouse_position()
+    assert px4 == 15.0 && py4 == 15.0
+    let (dx4, dy4) = input.mouse_delta()
+    assert dx4 == 0.0 && dy4 == 0.0
+    apply_one(mut input, platform.PlatformEvent.MouseWheel {
+        delta_x: std.f32.INFINITY,
+        delta_y: 1.0,
+    })
+    let (wx4, wy4) = input.wheel_delta()
+    assert wx4 == 0.0 && wy4 == 0.0
+}
+
+test "input gamepad tracks connect, buttons, axes, disconnect and reconnect" {
+    let input = Input.new()
+    let p0 = pad(0)
+    let p1 = pad(1)
+    assert !input.gamepad_connected(p0)
+    assert !input.gamepad_button_down(p0, platform.GamepadButton.South)
+    assert input.gamepad_axis(p0, platform.GamepadAxis.LeftX) == 0.0
+
+    // Unknown/unconnected pad events are ignored.
+    apply_one(mut input, platform.PlatformEvent.GamepadButtonChanged {
+        pad: p0,
+        button: platform.GamepadButton.South,
+        pressed: true,
+    })
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftX,
+        value: 0.8,
+    })
+    apply_one(mut input, platform.PlatformEvent.GamepadDisconnected { pad: p0 })
+    input.begin_fixed_step()
+    assert !input.gamepad_connected(p0)
+    assert !input.gamepad_button_down(p0, platform.GamepadButton.South)
+    assert !input.gamepad_button_pressed(p0, platform.GamepadButton.South)
+    assert input.gamepad_axis(p0, platform.GamepadAxis.LeftX) == 0.0
+
+    apply_one(mut input, platform.PlatformEvent.GamepadConnected { pad: p0 })
+    assert input.gamepad_connected(p0)
+    assert !input.gamepad_connected(p1)
+
+    // Button press and clamped axis values.
+    let pad_events: Vec<platform.PlatformEvent> = Vec.new()
+    pad_events.push(platform.PlatformEvent.GamepadButtonChanged {
+        pad: p0,
+        button: platform.GamepadButton.South,
+        pressed: true,
+    })
+    pad_events.push(platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftX,
+        value: 1.5,
+    })
+    pad_events.push(platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.RightTrigger,
+        value: -0.5,
+    })
+    pad_events.push(platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftY,
+        value: -0.25,
+    })
+    frame(mut input, pad_events)
+    assert input.gamepad_button_down(p0, platform.GamepadButton.South)
+    assert input.gamepad_axis(p0, platform.GamepadAxis.LeftX) == 1.0
+    assert input.gamepad_axis(p0, platform.GamepadAxis.RightTrigger) == 0.0
+    assert input.gamepad_axis(p0, platform.GamepadAxis.LeftY) == -0.25
+    input.begin_fixed_step()
+    assert input.gamepad_button_pressed(p0, platform.GamepadButton.South)
+    assert input.gamepad_button_down(p0, platform.GamepadButton.South)
+    input.begin_fixed_step()
+    assert !input.gamepad_button_pressed(p0, platform.GamepadButton.South)
+    assert input.gamepad_button_down(p0, platform.GamepadButton.South)
+
+    // Second pad is independent; non-finite axes are ignored.
+    apply_one(mut input, platform.PlatformEvent.GamepadConnected { pad: p1 })
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p1,
+        axis: platform.GamepadAxis.LeftX,
+        value: -0.75,
+    })
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftY,
+        value: std.f32.NAN,
+    })
+    assert input.gamepad_connected(p1)
+    assert input.gamepad_button_down(p0, platform.GamepadButton.South)
+    assert input.gamepad_axis(p1, platform.GamepadAxis.LeftX) == -0.75
+    assert input.gamepad_axis(p0, platform.GamepadAxis.LeftY) == -0.25
+
+    // Disconnect clears held state and axes, and latches released for held buttons.
+    apply_one(mut input, platform.PlatformEvent.GamepadDisconnected { pad: p0 })
+    assert !input.gamepad_connected(p0)
+    assert !input.gamepad_button_down(p0, platform.GamepadButton.South)
+    assert input.gamepad_axis(p0, platform.GamepadAxis.LeftX) == 0.0
+    input.begin_fixed_step()
+    assert input.gamepad_button_released(p0, platform.GamepadButton.South)
+    assert !input.gamepad_button_down(p0, platform.GamepadButton.South)
+
+    // Events for the disconnected pad are ignored.
+    apply_one(mut input, platform.PlatformEvent.GamepadButtonChanged {
+        pad: p0,
+        button: platform.GamepadButton.South,
+        pressed: true,
+    })
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftX,
+        value: 0.5,
+    })
+    input.begin_fixed_step()
+    assert !input.gamepad_button_down(p0, platform.GamepadButton.South)
+    assert !input.gamepad_button_pressed(p0, platform.GamepadButton.South)
+    assert input.gamepad_axis(p0, platform.GamepadAxis.LeftX) == 0.0
+    assert input.gamepad_connected(p1)
+
+    // Reconnect starts clean; a duplicate connect while connected is ignored.
+    apply_one(mut input, platform.PlatformEvent.GamepadConnected { pad: p0 })
+    assert input.gamepad_connected(p0)
+    assert !input.gamepad_button_down(p0, platform.GamepadButton.South)
+    assert input.gamepad_axis(p0, platform.GamepadAxis.LeftX) == 0.0
+    input.begin_fixed_step()
+    assert !input.gamepad_button_pressed(p0, platform.GamepadButton.South)
+    assert !input.gamepad_button_released(p0, platform.GamepadButton.South)
+
+    apply_one(mut input, platform.PlatformEvent.GamepadButtonChanged {
+        pad: p0,
+        button: platform.GamepadButton.South,
+        pressed: true,
+    })
+    apply_one(mut input, platform.PlatformEvent.GamepadConnected { pad: p0 })
+    input.begin_fixed_step()
+    assert input.gamepad_button_down(p0, platform.GamepadButton.South)
+    assert input.gamepad_button_pressed(p0, platform.GamepadButton.South)
+}
+
+test "input ActionMap validates names, duplicates and thresholds" {
+    let map = ActionMap.new()
+    assert map.action_count() == 0
+    assert !map.has_action("jump")
+
+    // Empty action names fail with field context across declarations and bindings.
+    let e_empty = try {
+        map.add_action("")?
+        expected_failure()
+    } catch { err => err }
+    assert e_empty.code == core.ErrorCode.InvalidArgument
+    assert_field(e_empty, "action")
+
+    let e_key_empty = try {
+        map.add_key("", platform.KeyCode.Space)?
+        expected_failure()
+    } catch { err => err }
+    assert e_key_empty.code == core.ErrorCode.InvalidArgument
+    assert_field(e_key_empty, "action")
+
+    let e_axis_empty = try {
+        map.add_gamepad_axis(
+            "",
+            platform.GamepadAxis.LeftX,
+            AxisDirection.Positive,
+            0.5,
+        )?
+        expected_failure()
+    } catch { err => err }
+    assert e_axis_empty.code == core.ErrorCode.InvalidArgument
+    assert_field(e_axis_empty, "action")
+
+    // Unknown key/button bindings are rejected.
+    let e_unknown_key = try {
+        map.add_key("jump", platform.KeyCode.Unknown)?
+        expected_failure()
+    } catch { err => err }
+    assert e_unknown_key.code == core.ErrorCode.InvalidArgument
+    assert_field(e_unknown_key, "key")
+
+    let e_unknown_button = try {
+        map.add_mouse_button("fire", platform.MouseButton.Unknown)?
+        expected_failure()
+    } catch { err => err }
+    assert e_unknown_button.code == core.ErrorCode.InvalidArgument
+    assert_field(e_unknown_button, "button")
+
+    // Invalid thresholds: <= 0, > 1, NaN.
+    let e_zero = try {
+        map.add_gamepad_axis(
+            "move",
+            platform.GamepadAxis.LeftX,
+            AxisDirection.Positive,
+            0.0,
+        )?
+        expected_failure()
+    } catch { err => err }
+    assert e_zero.code == core.ErrorCode.InvalidArgument
+    assert_field(e_zero, "threshold")
+
+    let e_negative = try {
+        map.add_gamepad_axis(
+            "move",
+            platform.GamepadAxis.LeftX,
+            AxisDirection.Positive,
+            -0.5,
+        )?
+        expected_failure()
+    } catch { err => err }
+    assert e_negative.code == core.ErrorCode.InvalidArgument
+    assert_field(e_negative, "threshold")
+
+    let e_high = try {
+        map.add_gamepad_axis(
+            "move",
+            platform.GamepadAxis.LeftX,
+            AxisDirection.Positive,
+            1.5,
+        )?
+        expected_failure()
+    } catch { err => err }
+    assert e_high.code == core.ErrorCode.InvalidArgument
+    assert_field(e_high, "threshold")
+
+    let e_nan = try {
+        map.add_gamepad_axis(
+            "move",
+            platform.GamepadAxis.LeftX,
+            AxisDirection.Positive,
+            std.f32.NAN,
+        )?
+        expected_failure()
+    } catch { err => err }
+    assert e_nan.code == core.ErrorCode.InvalidArgument
+    assert_field(e_nan, "threshold")
+    assert map.action_count() == 0
+
+    // Explicit action declaration; duplicate action name rejected.
+    map.add_action("jump")?
+    assert map.has_action("jump")
+    assert map.binding_count("jump") == 0
+    assert map.action_count() == 1
+    let e_dup_action = try {
+        map.add_action("jump")?
+        expected_failure()
+    } catch { err => err }
+    assert e_dup_action.code == core.ErrorCode.DuplicateId
+    assert_field(e_dup_action, "action")
+
+    // Bindings; duplicate identical binding rejected, distinct bindings combine.
+    map.add_key("jump", platform.KeyCode.Space)?
+    assert map.binding_count("jump") == 1
+    let e_dup_binding = try {
+        map.add_key("jump", platform.KeyCode.Space)?
+        expected_failure()
+    } catch { err => err }
+    assert e_dup_binding.code == core.ErrorCode.DuplicateId
+    assert_field(e_dup_binding, "binding")
+    assert map.binding_count("jump") == 1
+
+    map.add_key("jump", platform.KeyCode.W)?
+    map.add_mouse_button("jump", platform.MouseButton.Left)?
+    map.add_gamepad_button("jump", platform.GamepadButton.South)?
+    map.add_gamepad_button_for_pad("pad_east", pad(0), platform.GamepadButton.East)?
+    map.add_gamepad_axis(
+        "right",
+        platform.GamepadAxis.LeftX,
+        AxisDirection.Positive,
+        DEFAULT_AXIS_THRESHOLD,
+    )?
+    map.add_gamepad_axis(
+        "left",
+        platform.GamepadAxis.LeftX,
+        AxisDirection.Negative,
+        1.0,
+    )?
+    map.add_gamepad_axis_for_pad(
+        "trigger",
+        pad(1),
+        platform.GamepadAxis.RightTrigger,
+        AxisDirection.Positive,
+        0.75,
+    )?
+    assert map.binding_count("jump") == 4
+    assert map.binding_count("pad_east") == 1
+    assert map.binding_count("right") == 1
+    assert map.binding_count("left") == 1
+    assert map.binding_count("trigger") == 1
+    assert map.binding_count("missing") == 0
+    assert map.action_count() == 5
+}
+
+test "input named actions combine bindings with OR semantics and edge latching" {
+    let map = ActionMap.new()
+    map.add_key("jump", platform.KeyCode.Space)?
+    map.add_mouse_button("jump", platform.MouseButton.Left)?
+    map.add_gamepad_button("jump", platform.GamepadButton.South)?
+    map.add_gamepad_button_for_pad("pad_east", pad(0), platform.GamepadButton.East)?
+    let input = Input.with_map(move map)
+    assert input.action_map().action_count() == 2
+
+    // Unknown actions return false for all queries.
+    assert !input.action_down("missing")
+    assert !input.action_pressed("missing")
+    assert !input.action_released("missing")
+    assert !input.action_down("Jump")
+
+    let p0 = pad(0)
+    let p1 = pad(1)
+
+    // Keyboard press triggers the action; edges wait for the fixed step.
+    apply_one(mut input, key_event(platform.KeyCode.Space, true))
+    assert input.action_down("jump")
+    assert !input.action_pressed("jump")
+    input.begin_fixed_step()
+    assert input.action_pressed("jump")
+    assert input.action_down("jump")
+    assert !input.action_released("jump")
+
+    // OR handoff: pressing mouse while key held does not re-trigger pressed.
+    frame(mut input, ev(platform.PlatformEvent.MouseButtonChanged {
+        button: platform.MouseButton.Left,
+        pressed: true,
+        x: 5.0,
+        y: 6.0,
+    }))
+    assert input.action_down("jump")
+    input.begin_fixed_step()
+    assert input.action_down("jump")
+    assert !input.action_pressed("jump")
+    assert !input.action_released("jump")
+
+    // Releasing the key while mouse still holds keeps the action down, no edge.
+    apply_one(mut input, key_event(platform.KeyCode.Space, false))
+    assert input.action_down("jump")
+    input.begin_fixed_step()
+    assert input.action_down("jump")
+    assert !input.action_pressed("jump")
+    assert !input.action_released("jump")
+
+    // Releasing the last binding releases the action.
+    frame(mut input, ev(platform.PlatformEvent.MouseButtonChanged {
+        button: platform.MouseButton.Left,
+        pressed: false,
+        x: 5.0,
+        y: 6.0,
+    }))
+    assert !input.action_down("jump")
+    input.begin_fixed_step()
+    assert input.action_released("jump")
+    assert !input.action_down("jump")
+    assert !input.action_pressed("jump")
+    input.begin_fixed_step()
+    assert !input.action_released("jump")
+
+    // Gamepad button binding: any-pad binding fires on a connected pad.
+    apply_one(mut input, platform.PlatformEvent.GamepadConnected { pad: p0 })
+    assert !input.action_down("jump")
+    apply_one(mut input, platform.PlatformEvent.GamepadButtonChanged {
+        pad: p0,
+        button: platform.GamepadButton.South,
+        pressed: true,
+    })
+    assert input.action_down("jump")
+    input.begin_fixed_step()
+    assert input.action_pressed("jump")
+    assert !input.action_released("jump")
+    apply_one(mut input, platform.PlatformEvent.GamepadButtonChanged {
+        pad: p0,
+        button: platform.GamepadButton.South,
+        pressed: false,
+    })
+    assert !input.action_down("jump")
+    input.begin_fixed_step()
+    assert input.action_released("jump")
+
+    // Disconnect also releases actions bound to a held gamepad button.
+    apply_one(mut input, platform.PlatformEvent.GamepadButtonChanged {
+        pad: p0,
+        button: platform.GamepadButton.South,
+        pressed: true,
+    })
+    input.begin_fixed_step()
+    assert input.action_down("jump")
+    assert input.action_pressed("jump")
+    apply_one(mut input, platform.PlatformEvent.GamepadDisconnected { pad: p0 })
+    input.begin_fixed_step()
+    assert !input.action_down("jump")
+    assert input.action_released("jump")
+    assert !input.action_pressed("jump")
+    apply_one(mut input, platform.PlatformEvent.GamepadConnected { pad: p0 })
+
+    // Pad-specific binding ignores other pads: pad_east is bound to pad 0 only.
+    apply_one(mut input, platform.PlatformEvent.GamepadConnected { pad: p1 })
+    apply_one(mut input, platform.PlatformEvent.GamepadButtonChanged {
+        pad: p1,
+        button: platform.GamepadButton.East,
+        pressed: true,
+    })
+    input.begin_fixed_step()
+    assert !input.action_down("pad_east")
+    assert !input.action_pressed("pad_east")
+    apply_one(mut input, platform.PlatformEvent.GamepadButtonChanged {
+        pad: p0,
+        button: platform.GamepadButton.East,
+        pressed: true,
+    })
+    input.begin_fixed_step()
+    assert input.action_down("pad_east")
+    assert input.action_pressed("pad_east")
+    assert input.gamepad_button_down(p1, platform.GamepadButton.East)
+    assert !input.action_down("jump")
+}
+
+test "input gamepad axis actions respect direction, threshold, any-pad OR and disconnect" {
+    let map = ActionMap.new()
+    map.add_gamepad_axis(
+        "right",
+        platform.GamepadAxis.LeftX,
+        AxisDirection.Positive,
+        0.5,
+    )?
+    map.add_gamepad_axis(
+        "left",
+        platform.GamepadAxis.LeftX,
+        AxisDirection.Negative,
+        0.5,
+    )?
+    map.add_gamepad_axis_for_pad(
+        "trigger1",
+        pad(1),
+        platform.GamepadAxis.RightTrigger,
+        AxisDirection.Positive,
+        0.75,
+    )?
+    let input = Input.with_map(move map)
+    let p0 = pad(0)
+    let p1 = pad(1)
+    apply_one(mut input, platform.PlatformEvent.GamepadConnected { pad: p0 })
+    apply_one(mut input, platform.PlatformEvent.GamepadConnected { pad: p1 })
+
+    // Below threshold is inactive; exact threshold activates.
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftX,
+        value: 0.49,
+    })
+    input.begin_fixed_step()
+    assert !input.action_down("right")
+    assert !input.action_pressed("right")
+
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftX,
+        value: 0.5,
+    })
+    input.begin_fixed_step()
+    assert input.action_down("right")
+    assert input.action_pressed("right")
+    assert !input.action_down("left")
+
+    // Crossing directly from right to left releases right and presses left.
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftX,
+        value: -0.75,
+    })
+    assert !input.action_down("right")
+    assert input.action_down("left")
+    input.begin_fixed_step()
+    assert input.action_released("right")
+    assert input.action_pressed("left")
+    assert !input.action_down("right")
+    assert input.action_down("left")
+
+    // Any-pad OR: pad 1 can also hold "right" while pad 0 holds "left".
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p1,
+        axis: platform.GamepadAxis.LeftX,
+        value: 0.8,
+    })
+    input.begin_fixed_step()
+    assert input.action_down("right")
+    assert input.action_pressed("right")
+    assert input.action_down("left")
+
+    // Returning pad 1 to zero leaves pad 0's left held; releasing pad 0 releases left.
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p1,
+        axis: platform.GamepadAxis.LeftX,
+        value: 0.0,
+    })
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftX,
+        value: 0.0,
+    })
+    input.begin_fixed_step()
+    assert !input.action_down("right")
+    assert input.action_released("right")
+    assert !input.action_down("left")
+    assert input.action_released("left")
+
+    // Pad-specific trigger binding uses only pad 1 and its threshold.
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.RightTrigger,
+        value: 1.0,
+    })
+    input.begin_fixed_step()
+    assert !input.action_down("trigger1")
+    apply_one(mut input, platform.PlatformEvent.GamepadAxisMoved {
+        pad: p1,
+        axis: platform.GamepadAxis.RightTrigger,
+        value: 0.8,
+    })
+    input.begin_fixed_step()
+    assert input.action_down("trigger1")
+    assert input.action_pressed("trigger1")
+
+    // Disconnect clears held axis actions with a released edge.
+    apply_one(mut input, platform.PlatformEvent.GamepadDisconnected { pad: p1 })
+    input.begin_fixed_step()
+    assert !input.action_down("trigger1")
+    assert input.action_released("trigger1")
+    assert !input.action_pressed("trigger1")
+    assert input.gamepad_axis(p1, platform.GamepadAxis.RightTrigger) == 0.0
+}
+
+test "input edges survive zero-step frames and are consumed by the first fixed step" {
+    let map = ActionMap.new()
+    map.add_key("jump", platform.KeyCode.Space)?
+    map.add_key("tap", platform.KeyCode.A)?
+    map.add_key("repress", platform.KeyCode.B)?
+    let input = Input.with_map(move map)
+
+    // Frame 1: press; no fixed step. Frame 2: another zero-step frame.
+    apply_one(mut input, key_event(platform.KeyCode.Space, true))
+    apply_one(mut input, platform.PlatformEvent.QuitRequested)
+    assert input.key_down(platform.KeyCode.Space)
+    assert input.action_down("jump")
+    assert !input.key_pressed(platform.KeyCode.Space)
+    assert !input.action_pressed("jump")
+
+    // Frame 3: first fixed step consumes the pending press exactly once.
+    input.begin_fixed_step()
+    assert input.key_pressed(platform.KeyCode.Space)
+    assert input.action_pressed("jump")
+    assert input.key_down(platform.KeyCode.Space)
+    assert input.action_down("jump")
+    assert !input.key_released(platform.KeyCode.Space)
+    assert !input.action_released("jump")
+    // Deterministic snapshot: repeated queries in the same fixed step are identical.
+    assert input.key_pressed(platform.KeyCode.Space)
+    assert input.action_pressed("jump")
+
+    // Catch-up steps 2 and 3 in the same frame see held state only.
+    input.begin_fixed_step()
+    assert !input.key_pressed(platform.KeyCode.Space)
+    assert !input.action_pressed("jump")
+    assert input.key_down(platform.KeyCode.Space)
+    assert input.action_down("jump")
+    input.begin_fixed_step()
+    assert !input.key_pressed(platform.KeyCode.Space)
+    assert !input.action_pressed("jump")
+    assert input.key_down(platform.KeyCode.Space)
+    assert input.action_down("jump")
+
+    // Release during zero-step frames survives to the next first fixed step.
+    apply_one(mut input, key_event(platform.KeyCode.Space, false))
+    apply_one(mut input, platform.PlatformEvent.QuitRequested)
+    assert !input.key_down(platform.KeyCode.Space)
+    assert !input.action_down("jump")
+    assert !input.key_released(platform.KeyCode.Space)
+    input.begin_fixed_step()
+    assert input.key_released(platform.KeyCode.Space)
+    assert input.action_released("jump")
+    assert !input.key_down(platform.KeyCode.Space)
+    assert !input.action_down("jump")
+    assert !input.key_pressed(platform.KeyCode.Space)
+    assert !input.action_pressed("jump")
+    input.begin_fixed_step()
+    assert !input.key_released(platform.KeyCode.Space)
+    assert !input.action_released("jump")
+
+    // Press + release across zero-step frames latches both edges for the next step.
+    apply_one(mut input, key_event(platform.KeyCode.A, true))
+    apply_one(mut input, key_event(platform.KeyCode.A, false))
+    assert !input.key_down(platform.KeyCode.A)
+    assert !input.action_down("tap")
+    input.begin_fixed_step()
+    assert !input.key_down(platform.KeyCode.A)
+    assert input.key_pressed(platform.KeyCode.A)
+    assert input.key_released(platform.KeyCode.A)
+    assert !input.action_down("tap")
+    assert input.action_pressed("tap")
+    assert input.action_released("tap")
+
+    // Press, release, press before the next step: held true with both edges latched.
+    apply_one(mut input, key_event(platform.KeyCode.B, true))
+    apply_one(mut input, key_event(platform.KeyCode.B, false))
+    apply_one(mut input, key_event(platform.KeyCode.B, true))
+    input.begin_fixed_step()
+    assert input.key_down(platform.KeyCode.B)
+    assert input.key_pressed(platform.KeyCode.B)
+    assert input.key_released(platform.KeyCode.B)
+    assert input.action_down("repress")
+    assert input.action_pressed("repress")
+    assert input.action_released("repress")
+
+    // No edges raised in a frame: next first step clears previous snapshot, held stays.
+    apply_one(mut input, platform.PlatformEvent.QuitRequested)
+    input.begin_fixed_step()
+    assert input.key_down(platform.KeyCode.B)
+    assert input.action_down("repress")
+    assert !input.key_pressed(platform.KeyCode.B)
+    assert !input.key_released(platform.KeyCode.B)
+    assert !input.action_pressed("repress")
+    assert !input.action_released("repress")
+}
+
+test "input focus loss releases keyboard and mouse state and ignores input until refocus" {
+    let map = ActionMap.new()
+    map.add_key("jump", platform.KeyCode.Space)?
+    map.add_mouse_button("fire", platform.MouseButton.Left)?
+    map.add_gamepad_button("pad_btn", platform.GamepadButton.South)?
+    map.add_gamepad_axis(
+        "pad_axis",
+        platform.GamepadAxis.LeftX,
+        AxisDirection.Positive,
+        0.5,
+    )?
+    let input = Input.with_map(move map)
+    let p0 = pad(0)
+    apply_one(mut input, platform.PlatformEvent.GamepadConnected { pad: p0 })
+
+    // Hold keyboard, mouse button, gamepad button and gamepad axis.
+    let held: Vec<platform.PlatformEvent> = Vec.new()
+    held.push(key_event(platform.KeyCode.Space, true))
+    held.push(platform.PlatformEvent.MouseButtonChanged {
+        button: platform.MouseButton.Left,
+        pressed: true,
+        x: 2.0,
+        y: 3.0,
+    })
+    held.push(platform.PlatformEvent.GamepadButtonChanged {
+        pad: p0,
+        button: platform.GamepadButton.South,
+        pressed: true,
+    })
+    held.push(platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftX,
+        value: 0.9,
+    })
+    frame(mut input, held)
+    input.begin_fixed_step()
+    assert input.key_down(platform.KeyCode.Space)
+    assert input.action_down("jump")
+    assert input.mouse_button_down(platform.MouseButton.Left)
+    assert input.action_down("fire")
+    assert input.action_down("pad_btn")
+    assert input.action_down("pad_axis")
+    assert input.action_pressed("jump")
+
+    // Focus loss releases keyboard and mouse held state with released edges; gamepads
+    // remain unaffected by focus loss (disconnect handles gamepads separately).
+    apply_one(mut input, focus_event(false))
+    assert !input.focused()
+    assert !input.key_down(platform.KeyCode.Space)
+    assert !input.mouse_button_down(platform.MouseButton.Left)
+    assert !input.action_down("jump")
+    assert !input.action_down("fire")
+    assert input.gamepad_button_down(p0, platform.GamepadButton.South)
+    assert input.action_down("pad_btn")
+    assert input.action_down("pad_axis")
+    input.begin_fixed_step()
+    assert input.key_released(platform.KeyCode.Space)
+    assert input.mouse_button_released(platform.MouseButton.Left)
+    assert input.action_released("jump")
+    assert input.action_released("fire")
+    assert !input.action_pressed("jump")
+    assert !input.action_pressed("fire")
+    // Gamepad actions were not released and do not re-press.
+    assert !input.action_released("pad_btn")
+    assert !input.action_pressed("pad_btn")
+    assert input.action_pressed("pad_axis") == false
+    assert input.action_released("pad_axis") == false
+
+    // Keyboard/mouse events while unfocused are ignored; mouse position is unchanged.
+    let ignored: Vec<platform.PlatformEvent> = Vec.new()
+    ignored.push(key_event(platform.KeyCode.W, true))
+    ignored.push(platform.PlatformEvent.MouseMoved { x: 99.0, y: 99.0, dx: 5.0, dy: 5.0 })
+    ignored.push(platform.PlatformEvent.MouseButtonChanged {
+        button: platform.MouseButton.Right,
+        pressed: true,
+        x: 99.0,
+        y: 99.0,
+    })
+    frame(mut input, ignored)
+    assert !input.key_down(platform.KeyCode.W)
+    assert !input.mouse_button_down(platform.MouseButton.Right)
+    let (mx, my) = input.mouse_position()
+    assert mx == 2.0 && my == 3.0
+    let (mdx, mdy) = input.mouse_delta()
+    assert mdx == 0.0 && mdy == 0.0
+    input.begin_fixed_step()
+    assert !input.key_pressed(platform.KeyCode.W)
+    assert !input.mouse_button_pressed(platform.MouseButton.Right)
+    assert !input.key_released(platform.KeyCode.Space)
+    assert !input.action_released("jump")
+
+    // Refocus starts clean; new presses produce normal edges.
+    apply_one(mut input, focus_event(true))
+    assert input.focused()
+    assert !input.key_down(platform.KeyCode.Space)
+    apply_one(mut input, key_event(platform.KeyCode.W, true))
+    assert input.key_down(platform.KeyCode.W)
+    input.begin_fixed_step()
+    assert input.key_pressed(platform.KeyCode.W)
+}
+
+test "input deterministic event sequence yields identical state across instances" {
+    let map_a = ActionMap.new()
+    map_a.add_key("move", platform.KeyCode.W)?
+    map_a.add_mouse_button("fire", platform.MouseButton.Left)?
+    map_a.add_gamepad_button("act", platform.GamepadButton.South)?
+    map_a.add_gamepad_axis(
+        "right",
+        platform.GamepadAxis.LeftX,
+        AxisDirection.Positive,
+        0.5,
+    )?
+    let map_b = ActionMap.new()
+    map_b.add_key("move", platform.KeyCode.W)?
+    map_b.add_mouse_button("fire", platform.MouseButton.Left)?
+    map_b.add_gamepad_button("act", platform.GamepadButton.South)?
+    map_b.add_gamepad_axis(
+        "right",
+        platform.GamepadAxis.LeftX,
+        AxisDirection.Positive,
+        0.5,
+    )?
+    let a = Input.with_map(move map_a)
+    let b = Input.with_map(move map_b)
+    let p0 = pad(0)
+
+    let events: Vec<platform.PlatformEvent> = Vec.new()
+    events.push(platform.PlatformEvent.GamepadConnected { pad: p0 })
+    events.push(key_event(platform.KeyCode.W, true))
+    events.push(platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftX,
+        value: 0.75,
+    })
+    events.push(platform.PlatformEvent.MouseMoved { x: 4.0, y: 5.0, dx: 1.0, dy: 2.0 })
+    events.push(platform.PlatformEvent.MouseButtonChanged {
+        button: platform.MouseButton.Left,
+        pressed: true,
+        x: 4.0,
+        y: 5.0,
+    })
+    events.push(platform.PlatformEvent.GamepadButtonChanged {
+        pad: p0,
+        button: platform.GamepadButton.South,
+        pressed: true,
+    })
+    events.push(platform.PlatformEvent.MouseWheel { delta_x: 0.0, delta_y: -1.0 })
+    events.push(platform.PlatformEvent.GamepadAxisMoved {
+        pad: p0,
+        axis: platform.GamepadAxis.LeftX,
+        value: 0.0,
+    })
+    events.push(key_event(platform.KeyCode.W, false))
+    events.push(platform.PlatformEvent.GamepadDisconnected { pad: p0 })
+    events.push(focus_event(false))
+    events.push(focus_event(true))
+
+    let i = 0u64
+    while i < events.len() {
+        let e = events[i]
+        frame(mut a, ev(e))
+        frame(mut b, ev(e))
+        // Every other frame has a fixed step (including catch-up second steps).
+        if i % 2 == 0 {
+            a.begin_fixed_step()
+            b.begin_fixed_step()
+        } else {
+            a.begin_fixed_step()
+            a.begin_fixed_step()
+            b.begin_fixed_step()
+            b.begin_fixed_step()
+        }
+        assert a.key_down(platform.KeyCode.W) == b.key_down(platform.KeyCode.W)
+        assert a.key_pressed(platform.KeyCode.W) == b.key_pressed(platform.KeyCode.W)
+        assert a.key_released(platform.KeyCode.W) == b.key_released(platform.KeyCode.W)
+        assert a.mouse_button_down(platform.MouseButton.Left)
+            == b.mouse_button_down(platform.MouseButton.Left)
+        assert a.mouse_button_pressed(platform.MouseButton.Left)
+            == b.mouse_button_pressed(platform.MouseButton.Left)
+        assert a.mouse_button_released(platform.MouseButton.Left)
+            == b.mouse_button_released(platform.MouseButton.Left)
+        let (ax, ay) = a.mouse_position()
+        let (bx, by) = b.mouse_position()
+        assert ax == bx && ay == by
+        let (adx, ady) = a.mouse_delta()
+        let (bdx, bdy) = b.mouse_delta()
+        assert adx == bdx && ady == bdy
+        let (awx, awy) = a.wheel_delta()
+        let (bwx, bwy) = b.wheel_delta()
+        assert awx == bwx && awy == bwy
+        assert a.gamepad_connected(p0) == b.gamepad_connected(p0)
+        assert a.gamepad_button_down(p0, platform.GamepadButton.South)
+            == b.gamepad_button_down(p0, platform.GamepadButton.South)
+        assert a.gamepad_button_pressed(p0, platform.GamepadButton.South)
+            == b.gamepad_button_pressed(p0, platform.GamepadButton.South)
+        assert a.gamepad_button_released(p0, platform.GamepadButton.South)
+            == b.gamepad_button_released(p0, platform.GamepadButton.South)
+        assert a.gamepad_axis(p0, platform.GamepadAxis.LeftX)
+            == b.gamepad_axis(p0, platform.GamepadAxis.LeftX)
+        assert a.action_down("move") == b.action_down("move")
+        assert a.action_pressed("move") == b.action_pressed("move")
+        assert a.action_released("move") == b.action_released("move")
+        assert a.action_down("fire") == b.action_down("fire")
+        assert a.action_pressed("fire") == b.action_pressed("fire")
+        assert a.action_released("fire") == b.action_released("fire")
+        assert a.action_down("act") == b.action_down("act")
+        assert a.action_pressed("act") == b.action_pressed("act")
+        assert a.action_released("act") == b.action_released("act")
+        assert a.action_down("right") == b.action_down("right")
+        assert a.action_pressed("right") == b.action_pressed("right")
+        assert a.action_released("right") == b.action_released("right")
+        i += 1
+    }
+}

@@ -20,3 +20,17 @@ pub struct NativeWindowHandle {
 pub fn NativeWindowHandle.to_raw_u64(h: NativeWindowHandle) -> u64 {
     h.raw
 }
+
+/// INTERNAL BOUNDARY ACCESSOR — returns the native window identity for a live WindowHandle.
+/// Only renderer backend code (engine/renderer/sdl_gpu) may call this; it is never part of
+/// gameplay/runtime/input APIs. Requires an initialized Platform (INVALID_STATE before
+/// initialize or after shutdown) and a live handle (INVALID_HANDLE for stale/unknown/
+/// destroyed handles). The returned handle is valid only until that window is destroyed or
+/// the platform shuts down; the renderer must release it before destroy_window returns.
+pub fn Platform.native_window_handle<B: PlatformBackend>(
+    p: Platform<B>,
+    w: WindowHandle,
+) -> NativeWindowHandle fails { core.Error } {
+    require_initialized(p, "native_window_handle")?
+    window_native(p, w)?
+}

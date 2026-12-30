@@ -3,6 +3,7 @@ namespace platform
 /// Platform package version (matches package.blood).
 pub const PACKAGE_VERSION: str = "0.1.0"
 
-// Pure platform types/contracts live in this package (docs/platform.md):
-// handle.blood, window.blood, events.blood, errors.blood, internal.blood.
-// SDL3 bindings, Platform lifecycle and event polling are deferred to BE-004/BE-005.
+// Pure platform types/contracts and service abstraction live in this package
+// (docs/platform.md): handle.blood, window.blood, events.blood, errors.blood, service.blood,
+// test_backend.blood, internal.blood. The deterministic TestPlatformBackend is a test
+// double only; SDL3 bindings and the native backend are deferred to BE-004/BE-005.

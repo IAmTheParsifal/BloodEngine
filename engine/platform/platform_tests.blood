@@ -4,6 +4,34 @@ fn expected_failure() -> core.Error {
     core.Error.new(core.ErrorCode.NotFound, "expected failure did not happen")
 }
 
+fn calls_of(p: Platform<TestPlatformBackend>) -> str {
+    let b = p.backend()
+    let calls = b.calls.clone()
+    std.text.join(calls, ",")
+}
+
+fn scenario_trace() -> str fails { core.Error } {
+    let backend = TestPlatformBackend.new()
+    backend.queue_event(1, PlatformEvent.KeyChanged { key: KeyCode.Space, pressed: true, repeat: false })
+    backend.queue_event(1, PlatformEvent.MouseMoved { x: 5.0, y: 6.0, dx: 1.0, dy: -1.0 })
+    backend.set_metrics(1, WindowMetrics {
+        logical_width: 800,
+        logical_height: 600,
+        pixel_width: 1600,
+        pixel_height: 1200,
+    })
+    let p = Platform.new(move backend)
+    p.initialize()?
+    let h = p.create_window(WindowDesc { title: "Det", width: 800, height: 600 })?
+    let m = p.window_metrics(h)?
+    let evs = p.pump_events(h)?
+    p.shutdown()?
+    let b = p.backend()
+    let calls = b.calls.clone()
+    let trace = "h=${h.index()}:${h.generation()} m=${m.logical_width}x${m.logical_height}/${m.pixel_width}x${m.pixel_height} ev=${evs.len()} calls=${std.text.join(calls, ",")}"
+    trace
+}
+
 test "WindowHandle exposes parts, copies and compares by index and generation" {
     let a = WindowHandle.new(2, 3)
     assert a.index() == 2
@@ -383,4 +411,493 @@ test "NativeWindowHandle is an opaque copyable u64 boundary wrapper" {
     assert copied.to_raw_u64() == h.to_raw_u64()
     assert h != NativeWindowHandle { raw: 1 }
     assert NativeWindowHandle { raw: 0 }.to_raw_u64() == 0u64
+}
+
+test "platform service initializes, creates windows and shuts down in order" {
+    assert PlatformState.Uninitialized.as_str() == "UNINITIALIZED"
+    assert PlatformState.Initialized.as_str() == "INITIALIZED"
+    assert PlatformState.Stopped.as_str() == "STOPPED"
+    assert PlatformState.Failed.as_str() == "FAILED"
+
+    let backend = TestPlatformBackend.new()
+    let p = Platform.new(move backend)
+    assert p.state() == PlatformState.Uninitialized
+    assert !p.is_initialized()
+    assert p.window_count() == 0
+    assert calls_of(p) == ""
+
+    p.initialize()?
+    assert p.state() == PlatformState.Initialized
+    assert p.is_initialized()
+    assert calls_of(p) == "init"
+
+    let w1 = p.create_window(WindowDesc { title: "Main", width: 1280, height: 720 })?
+    let w2 = p.create_window(WindowDesc {
+        title: "Second",
+        width: 640,
+        height: 480,
+        resizable: false,
+        high_dpi: false,
+    })?
+    assert w1 == WindowHandle.new(0, 1)
+    assert w2 == WindowHandle.new(1, 1)
+    assert p.window_count() == 2
+    assert p.native_window_handle(w1)?.to_raw_u64() == 1u64
+    assert p.native_window_handle(w2)?.to_raw_u64() == 2u64
+    assert calls_of(p) == "init,create_window:1280x720,create_window:640x480"
+
+    p.destroy_window(w1)?
+    assert p.window_count() == 1
+    assert calls_of(p) == "init,create_window:1280x720,create_window:640x480,destroy_window:1"
+    p.destroy_window(w2)?
+    assert p.window_count() == 0
+    p.shutdown()?
+    assert p.state() == PlatformState.Stopped
+    assert !p.is_initialized()
+    assert p.window_count() == 0
+    assert calls_of(p) == "init,create_window:1280x720,create_window:640x480,destroy_window:1,destroy_window:2,shutdown"
+}
+
+test "test backend native raw values are controllable" {
+    let backend = TestPlatformBackend.new()
+    backend.set_next_native_raw(100)
+    let p = Platform.new(move backend)
+    p.initialize()?
+    let w1 = p.create_window(WindowDesc { title: "A", width: 10, height: 10 })?
+    let w2 = p.create_window(WindowDesc { title: "B", width: 10, height: 10 })?
+    assert w1 == WindowHandle.new(0, 1)
+    assert w2 == WindowHandle.new(1, 1)
+    assert p.native_window_handle(w1)?.to_raw_u64() == 100u64
+    assert p.native_window_handle(w2)?.to_raw_u64() == 101u64
+    p.shutdown()?
+    assert calls_of(p) == "init,create_window:10x10,create_window:10x10,destroy_window:101,destroy_window:100,shutdown"
+}
+
+test "platform service enforces lifecycle state rules" {
+    let backend = TestPlatformBackend.new()
+    let p = Platform.new(move backend)
+
+    // Before initialize every window operation fails INVALID_STATE without calling the backend.
+    let pre_create = try {
+        let _w = p.create_window(WindowDesc { title: "W", width: 100, height: 100 })?
+        expected_failure()
+    } catch { e => e }
+    assert pre_create.code == core.ErrorCode.InvalidState
+    assert pre_create.code.as_str() == "INVALID_STATE"
+    assert pre_create.message.contains("create_window")
+    assert pre_create.message.contains("UNINITIALIZED")
+    assert pre_create.suggestion.is_some()
+
+    let pre_destroy = try {
+        p.destroy_window(WindowHandle.new(0, 1))?
+        expected_failure()
+    } catch { e => e }
+    assert pre_destroy.code == core.ErrorCode.InvalidState
+    let pre_metrics = try {
+        let _m = p.window_metrics(WindowHandle.new(0, 1))?
+        expected_failure()
+    } catch { e => e }
+    assert pre_metrics.code == core.ErrorCode.InvalidState
+    let pre_pump = try {
+        let _e = p.pump_events(WindowHandle.new(0, 1))?
+        expected_failure()
+    } catch { e => e }
+    assert pre_pump.code == core.ErrorCode.InvalidState
+    let pre_native = try {
+        let _n = p.native_window_handle(WindowHandle.new(0, 1))?
+        expected_failure()
+    } catch { e => e }
+    assert pre_native.code == core.ErrorCode.InvalidState
+    assert calls_of(p) == ""
+
+    // Shutdown before initialize is a no-op success clearing to Stopped; initialize restarts it.
+    p.shutdown()?
+    assert p.state() == PlatformState.Stopped
+    assert calls_of(p) == ""
+    p.initialize()?
+    assert p.state() == PlatformState.Initialized
+    assert calls_of(p) == "init"
+
+    // Double initialize fails PLATFORM_ALREADY_INITIALIZED and calls no backend init.
+    let double_init = try {
+        p.initialize()?
+        expected_failure()
+    } catch { e => e }
+    assert double_init.code == core.ErrorCode.PlatformAlreadyInitialized
+    assert double_init.code.as_str() == "PLATFORM_ALREADY_INITIALIZED"
+    assert double_init.suggestion.is_some()
+    assert p.state() == PlatformState.Initialized
+    assert calls_of(p) == "init"
+
+    let w = p.create_window(WindowDesc { title: "W", width: 100, height: 100 })?
+    assert w == WindowHandle.new(0, 1)
+    p.destroy_window(w)?
+    p.shutdown()?
+    assert p.state() == PlatformState.Stopped
+    assert calls_of(p) == "init,create_window:100x100,destroy_window:1,shutdown"
+
+    // After shutdown, window operations fail INVALID_STATE and shutdown is idempotent.
+    let post_create = try {
+        let _w = p.create_window(WindowDesc { title: "W", width: 100, height: 100 })?
+        expected_failure()
+    } catch { e => e }
+    assert post_create.code == core.ErrorCode.InvalidState
+    assert post_create.message.contains("STOPPED")
+    let post_metrics = try {
+        let _m = p.window_metrics(w)?
+        expected_failure()
+    } catch { e => e }
+    assert post_metrics.code == core.ErrorCode.InvalidState
+    p.shutdown()?
+    assert p.state() == PlatformState.Stopped
+    assert calls_of(p) == "init,create_window:100x100,destroy_window:1,shutdown"
+
+    // Re-initialize from Stopped: old handles stay invalid, slots reuse with bumped generation.
+    p.initialize()?
+    assert p.state() == PlatformState.Initialized
+    let old_handle = try {
+        let _n = p.native_window_handle(w)?
+        expected_failure()
+    } catch { e => e }
+    assert old_handle.code == core.ErrorCode.InvalidHandle
+    assert old_handle.context.field == Option.Some("window")
+    let w2 = p.create_window(WindowDesc { title: "W2", width: 200, height: 100 })?
+    assert w2 == WindowHandle.new(0, 2)
+    assert p.native_window_handle(w2)?.to_raw_u64() == 2u64
+    p.shutdown()?
+    assert calls_of(p) == "init,create_window:100x100,destroy_window:1,shutdown,init,create_window:200x100,destroy_window:2,shutdown"
+}
+
+test "platform service validates window descriptions and create failures without leaking slots" {
+    let backend = TestPlatformBackend.new()
+    let p = Platform.new(move backend)
+    p.initialize()?
+    let bad_width = try {
+        let _w = p.create_window(WindowDesc { title: "Bad", width: 0, height: 720 })?
+        expected_failure()
+    } catch { e => e }
+    assert bad_width.code == core.ErrorCode.InvalidArgument
+    assert bad_width.context.field == Option.Some("width")
+    assert bad_width.suggestion.is_some()
+    let bad_height = try {
+        let _w = p.create_window(WindowDesc { title: "Bad", width: 1280, height: 0 })?
+        expected_failure()
+    } catch { e => e }
+    assert bad_height.code == core.ErrorCode.InvalidArgument
+    assert bad_height.context.field == Option.Some("height")
+    assert p.window_count() == 0
+    assert calls_of(p) == "init"
+
+    let ok = p.create_window(WindowDesc { title: "Ok", width: 320, height: 200 })?
+    assert ok == WindowHandle.new(0, 1)
+    assert p.native_window_handle(ok)?.to_raw_u64() == 1u64
+    p.shutdown()?
+
+    let failing = TestPlatformBackend.new()
+    failing.fail_at(BackendOp.CreateWindow, 0, core.ErrorCode.WindowCreateFailed, "no display")
+    let p2 = Platform.new(move failing)
+    p2.initialize()?
+    let failed = try {
+        let _w = p2.create_window(WindowDesc { title: "Fail", width: 320, height: 200 })?
+        expected_failure()
+    } catch { e => e }
+    assert failed.code == core.ErrorCode.WindowCreateFailed
+    assert failed.code.as_str() == "WINDOW_CREATE_FAILED"
+    assert failed.message == "no display"
+    assert p2.state() == PlatformState.Initialized
+    assert p2.window_count() == 0
+    assert calls_of(p2) == "init,create_window:320x200"
+
+    // Failed create consumed neither a handle slot nor a native raw value.
+    let next = p2.create_window(WindowDesc { title: "Next", width: 320, height: 200 })?
+    assert next == WindowHandle.new(0, 1)
+    assert p2.native_window_handle(next)?.to_raw_u64() == 1u64
+    assert p2.window_count() == 1
+}
+
+test "platform service validates metrics, resize/minimize/restore and catches backend violations" {
+    let backend = TestPlatformBackend.new()
+    backend.set_metrics(1, WindowMetrics {
+        logical_width: 1280,
+        logical_height: 720,
+        pixel_width: 2560,
+        pixel_height: 1440,
+    })
+    backend.push_metrics(1, WindowMetrics {
+        logical_width: 1280,
+        logical_height: 720,
+        pixel_width: 0,
+        pixel_height: 0,
+    })
+    backend.push_metrics(1, WindowMetrics {
+        logical_width: 1280,
+        logical_height: 720,
+        pixel_width: 2560,
+        pixel_height: 1440,
+    })
+    let p = Platform.new(move backend)
+    p.initialize()?
+    let w = p.create_window(WindowDesc { title: "M", width: 1280, height: 720 })?
+
+    let initial = p.window_metrics(w)?
+    assert initial.logical_width == 1280
+    assert initial.logical_height == 720
+    assert initial.pixel_width == 2560
+    assert initial.pixel_height == 1440
+    assert !initial.is_minimized()
+
+    let minimized = p.window_metrics(w)?
+    assert minimized.is_minimized()
+    assert minimized.pixel_width == 0
+    assert minimized.pixel_height == 0
+
+    let restored = p.window_metrics(w)?
+    assert !restored.is_minimized()
+    assert restored.pixel_width == 2560
+    assert restored.pixel_height == 1440
+
+    // Pending snapshots exhausted: the current (restored) metrics stay in effect.
+    let steady = p.window_metrics(w)?
+    assert steady == restored
+    assert calls_of(p) == "init,create_window:1280x720,window_metrics:1,window_metrics:1,window_metrics:1,window_metrics:1"
+
+    // Unknown handle fails INVALID_HANDLE without a backend metrics call.
+    let unknown = try {
+        let _m = p.window_metrics(WindowHandle.new(7, 1))?
+        expected_failure()
+    } catch { e => e }
+    assert unknown.code == core.ErrorCode.InvalidHandle
+    assert unknown.context.field == Option.Some("window")
+    assert calls_of(p) == "init,create_window:1280x720,window_metrics:1,window_metrics:1,window_metrics:1,window_metrics:1"
+
+    // Destroyed handle fails INVALID_HANDLE too.
+    p.destroy_window(w)?
+    let stale = try {
+        let _m = p.window_metrics(w)?
+        expected_failure()
+    } catch { e => e }
+    assert stale.code == core.ErrorCode.InvalidHandle
+    assert stale.context.field == Option.Some("window")
+
+    // Backend-provided metrics violating the logical-size invariant are caught.
+    let bad_backend = TestPlatformBackend.new()
+    bad_backend.set_metrics(1, WindowMetrics {
+        logical_width: 0,
+        logical_height: 720,
+        pixel_width: 2560,
+        pixel_height: 1440,
+    })
+    let p_bad = Platform.new(move bad_backend)
+    p_bad.initialize()?
+    let w_bad = p_bad.create_window(WindowDesc { title: "Bad", width: 1280, height: 720 })?
+    let violation = try {
+        let _m = p_bad.window_metrics(w_bad)?
+        expected_failure()
+    } catch { e => e }
+    assert violation.code == core.ErrorCode.InvalidArgument
+    assert violation.context.field == Option.Some("logical_width")
+    assert violation.suggestion.is_some()
+}
+
+test "platform service handles destroy failures transactionally" {
+    let backend = TestPlatformBackend.new()
+    backend.set_metrics(1, WindowMetrics {
+        logical_width: 640,
+        logical_height: 480,
+        pixel_width: 640,
+        pixel_height: 480,
+    })
+    backend.fail_at(BackendOp.DestroyWindow, 0, core.ErrorCode.InvalidHandle, "native destroy failed")
+    let p = Platform.new(move backend)
+    p.initialize()?
+    let w = p.create_window(WindowDesc { title: "W", width: 640, height: 480 })?
+
+    let failed = try {
+        p.destroy_window(w)?
+        expected_failure()
+    } catch { e => e }
+    assert failed.code == core.ErrorCode.InvalidHandle
+    assert failed.message == "native destroy failed"
+    assert p.window_count() == 1
+    assert p.native_window_handle(w)?.to_raw_u64() == 1u64
+    let m = p.window_metrics(w)?
+    assert m.logical_width == 640
+
+    // The handle remains valid; retrying destroy succeeds.
+    p.destroy_window(w)?
+    assert p.window_count() == 0
+    let gone = try {
+        let _n = p.native_window_handle(w)?
+        expected_failure()
+    } catch { e => e }
+    assert gone.code == core.ErrorCode.InvalidHandle
+    assert gone.context.field == Option.Some("window")
+    assert calls_of(p) == "init,create_window:640x480,destroy_window:1,window_metrics:1,destroy_window:1"
+}
+
+test "platform service pumps events FIFO per window and drains them" {
+    let e1 = PlatformEvent.KeyChanged { key: KeyCode.A, pressed: true, repeat: false }
+    let e2 = PlatformEvent.MouseMoved { x: 1.0, y: 2.0, dx: 3.0, dy: 4.0 }
+    let e3 = PlatformEvent.WindowResized { window: WindowHandle.new(0, 1), pixel_width: 800, pixel_height: 600 }
+    let e4 = PlatformEvent.GamepadConnected { pad: GamepadId.new(0) }
+
+    let backend = TestPlatformBackend.new()
+    backend.queue_event(1, e1)
+    backend.queue_event(1, e2)
+    backend.queue_event(1, e3)
+    backend.queue_event(2, e4)
+    let p = Platform.new(move backend)
+    p.initialize()?
+    let w1 = p.create_window(WindowDesc { title: "One", width: 800, height: 600 })?
+    let w2 = p.create_window(WindowDesc { title: "Two", width: 400, height: 300 })?
+
+    let events1 = p.pump_events(w1)?
+    assert events1.len() == 3
+    assert events1[0] == e1
+    assert events1[1] == e2
+    assert events1[2] == e3
+    let drained = p.pump_events(w1)?
+    assert drained.len() == 0
+
+    let events2 = p.pump_events(w2)?
+    assert events2.len() == 1
+    assert events2[0] == e4
+    let events1_again = p.pump_events(w1)?
+    assert events1_again.len() == 0
+
+    let bad = try {
+        let _ev = p.pump_events(WindowHandle.new(9, 1))?
+        expected_failure()
+    } catch { e => e }
+    assert bad.code == core.ErrorCode.InvalidHandle
+    assert bad.context.field == Option.Some("window")
+    assert calls_of(p) == "init,create_window:800x600,create_window:400x300,pump_events:1,pump_events:1,pump_events:2,pump_events:1"
+
+    // Pump failure propagates and leaves the queue intact for the next attempt.
+    let failing = TestPlatformBackend.new()
+    failing.queue_event(1, PlatformEvent.QuitRequested)
+    failing.fail_at(BackendOp.PumpEvents, 0, core.ErrorCode.InvalidState, "pump failed")
+    let pf = Platform.new(move failing)
+    pf.initialize()?
+    let wf = pf.create_window(WindowDesc { title: "F", width: 10, height: 10 })?
+    let failed = try {
+        let _ev = pf.pump_events(wf)?
+        expected_failure()
+    } catch { e => e }
+    assert failed.code == core.ErrorCode.InvalidState
+    assert failed.message == "pump failed"
+    let queued = pf.pump_events(wf)?
+    assert queued.len() == 1
+    assert queued[0] == PlatformEvent.QuitRequested
+}
+
+test "platform service propagates init failure and shutdown clears failed state" {
+    let backend = TestPlatformBackend.new()
+    backend.fail_at(BackendOp.Init, 0, core.ErrorCode.PlatformInitFailed, "video unavailable")
+    let p = Platform.new(move backend)
+
+    let failed = try {
+        p.initialize()?
+        expected_failure()
+    } catch { e => e }
+    assert failed.code == core.ErrorCode.PlatformInitFailed
+    assert failed.code.as_str() == "PLATFORM_INIT_FAILED"
+    assert failed.message == "video unavailable"
+    assert p.state() == PlatformState.Failed
+    assert !p.is_initialized()
+    assert calls_of(p) == "init"
+
+    // Window operations fail INVALID_STATE in Failed.
+    let op = try {
+        let _w = p.create_window(WindowDesc { title: "W", width: 10, height: 10 })?
+        expected_failure()
+    } catch { e => e }
+    assert op.code == core.ErrorCode.InvalidState
+    assert op.message.contains("FAILED")
+
+    // Initialize while Failed is INVALID_STATE and calls no backend init.
+    let again = try {
+        p.initialize()?
+        expected_failure()
+    } catch { e => e }
+    assert again.code == core.ErrorCode.InvalidState
+    assert again.message.contains("FAILED")
+    assert again.suggestion.is_some()
+    assert calls_of(p) == "init"
+
+    // Shutdown clears Failed without calling backend shutdown.
+    p.shutdown()?
+    assert p.state() == PlatformState.Stopped
+    assert calls_of(p) == "init"
+
+    // Re-initialize from Stopped succeeds; the injected failure only matched init call 0.
+    p.initialize()?
+    assert p.state() == PlatformState.Initialized
+    assert calls_of(p) == "init,init"
+}
+
+test "platform service shutdown destroys remaining windows in reverse order and is best-effort" {
+    let backend = TestPlatformBackend.new()
+    let p = Platform.new(move backend)
+    p.initialize()?
+    let w1 = p.create_window(WindowDesc { title: "A", width: 100, height: 100 })?
+    let w2 = p.create_window(WindowDesc { title: "B", width: 200, height: 100 })?
+    let w3 = p.create_window(WindowDesc { title: "C", width: 300, height: 100 })?
+    assert w1 == WindowHandle.new(0, 1)
+    assert w2 == WindowHandle.new(1, 1)
+    assert w3 == WindowHandle.new(2, 1)
+    p.destroy_window(w2)?
+    p.shutdown()?
+    assert p.window_count() == 0
+    assert p.state() == PlatformState.Stopped
+    assert calls_of(p) == "init,create_window:100x100,create_window:200x100,create_window:300x100,destroy_window:2,destroy_window:3,destroy_window:1,shutdown"
+    // Idempotent: second shutdown calls no backend operation.
+    p.shutdown()?
+    assert p.state() == PlatformState.Stopped
+    assert calls_of(p) == "init,create_window:100x100,create_window:200x100,create_window:300x100,destroy_window:2,destroy_window:3,destroy_window:1,shutdown"
+
+    // Failures during shutdown (destroy and backend shutdown) are best-effort: all steps
+    // still run and the first error (the destroy of the newest remaining window) is preserved.
+    let failing = TestPlatformBackend.new()
+    failing.fail_at(BackendOp.DestroyWindow, 0, core.ErrorCode.InvalidHandle, "destroy failed")
+    failing.fail_at(BackendOp.Shutdown, 0, core.ErrorCode.InvalidState, "shutdown failed")
+    let p2 = Platform.new(move failing)
+    p2.initialize()?
+    let _a = p2.create_window(WindowDesc { title: "A", width: 100, height: 100 })?
+    let _b = p2.create_window(WindowDesc { title: "B", width: 200, height: 100 })?
+    let _c = p2.create_window(WindowDesc { title: "C", width: 300, height: 100 })?
+    let first = try {
+        p2.shutdown()?
+        expected_failure()
+    } catch { e => e }
+    assert first.code == core.ErrorCode.InvalidHandle
+    assert first.message == "destroy failed"
+    assert p2.state() == PlatformState.Stopped
+    assert p2.window_count() == 0
+    assert calls_of(p2) == "init,create_window:100x100,create_window:200x100,create_window:300x100,destroy_window:3,destroy_window:2,destroy_window:1,shutdown"
+    p2.shutdown()?
+    assert calls_of(p2) == "init,create_window:100x100,create_window:200x100,create_window:300x100,destroy_window:3,destroy_window:2,destroy_window:1,shutdown"
+
+    // Backend shutdown failure alone: state still becomes Stopped and is idempotent after.
+    let b3 = TestPlatformBackend.new()
+    b3.fail_at(BackendOp.Shutdown, 0, core.ErrorCode.InvalidState, "backend shutdown failed")
+    let p3 = Platform.new(move b3)
+    p3.initialize()?
+    let err = try {
+        p3.shutdown()?
+        expected_failure()
+    } catch { e => e }
+    assert err.code == core.ErrorCode.InvalidState
+    assert err.message == "backend shutdown failed"
+    assert p3.state() == PlatformState.Stopped
+    assert calls_of(p3) == "init,shutdown"
+    p3.shutdown()?
+    assert calls_of(p3) == "init,shutdown"
+}
+
+test "platform service is deterministic across repeated runs" {
+    let t1 = scenario_trace()?
+    let t2 = scenario_trace()?
+    assert t1 == t2
+    assert t1 == "h=0:1 m=800x600/1600x1200 ev=2 calls=init,create_window:800x600,window_metrics:1,pump_events:1,destroy_window:1,shutdown"
 }

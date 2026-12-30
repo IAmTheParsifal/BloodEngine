@@ -1,0 +1,100 @@
+namespace assets
+
+/// Stable logical asset ID registry built from a validated manifest. Entries are stored
+/// sorted by ascending `id`; lookups are by logical id only, so changing an asset's
+/// `source` path in the manifest never changes its id or invalidates id-based lookups.
+pub struct AssetRegistry {
+    entries: Vec<AssetEntry>,
+    index: Map<str, u64>,
+}
+
+fn asset_not_found(id: str) -> core.Error {
+    core.Error.new(core.ErrorCode.AssetNotFound, "asset '${id}' is not in the manifest")
+        .with_asset(id)
+        .with_suggestion("Add the asset to the manifest with id '${id}' or fix the reference.")
+}
+
+/// Creates an empty registry.
+pub fn AssetRegistry.new() -> AssetRegistry {
+    let entries: Vec<AssetEntry> = Vec.new()
+    let index: Map<str, u64> = Map.new()
+    AssetRegistry { entries, index }
+}
+
+/// Builds a registry from a manifest, validating every entry (valid ids and source paths,
+/// no duplicate ids). Duplicate ids fail with `DUPLICATE_ID`; invalid ids/source paths
+/// fail with `MALFORMED_FIELD`; errors carry field (`assets[i].id` / `assets[i].source`)
+/// and asset context when the id is known.
+pub fn AssetRegistry.from_manifest(manifest: AssetManifest) -> AssetRegistry fails { core.Error } {
+    validate_manifest(manifest)?
+    let n = manifest.assets.len()
+    let order: Vec<u64> = Vec.new()
+    for i in 0..n {
+        order.push(i)
+    }
+    let k = 0u64
+    while k < n {
+        let min = k
+        let j = k + 1
+        while j < n {
+            if std.text.cmp(manifest.assets[order[j]].id, manifest.assets[order[min]].id) == std.Ordering.Less {
+                min = j
+            }
+            j += 1
+        }
+        if min != k {
+            let tmp = order[k]
+            order[k] = order[min]
+            order[min] = tmp
+        }
+        k += 1
+    }
+    let entries: Vec<AssetEntry> = Vec.new()
+    let index: Map<str, u64> = Map.new()
+    for pos in 0..n {
+        let src = order[pos]
+        let id = manifest.assets[src].id
+        let entry = copy_entry(manifest.assets[src])
+        entries.push(move entry)
+        index.insert(move id.clone(), move pos)
+    }
+    AssetRegistry { entries, index }
+}
+
+/// Number of assets in the registry.
+pub fn AssetRegistry.len(reg: AssetRegistry) -> u64 {
+    reg.entries.len()
+}
+
+/// True when the registry has no assets.
+pub fn AssetRegistry.is_empty(reg: AssetRegistry) -> bool {
+    reg.entries.len() == 0
+}
+
+/// True when logical asset id `id` exists in the registry.
+pub fn AssetRegistry.contains(reg: AssetRegistry, id: str) -> bool {
+    reg.index.contains(id)
+}
+
+/// Looks up logical asset id `id`, returning a copy of the entry (type and current source
+/// path) or None when absent.
+pub fn AssetRegistry.lookup(reg: AssetRegistry, id: str) -> Option<AssetEntry> {
+    if reg.index.lookup(id) is .Some(idx) {
+        return Option.Some(copy_entry(reg.entries[idx]))
+    }
+    Option.None
+}
+
+/// Resolves logical asset id `id` to its entry (type and current source path).
+/// Fails with `ASSET_NOT_FOUND` and `context.asset = Some(id)` when the id is not present.
+pub fn AssetRegistry.resolve(reg: AssetRegistry, id: str) -> AssetEntry fails { core.Error } {
+    if reg.index.lookup(id) is .Some(idx) {
+        return copy_entry(reg.entries[idx])
+    }
+    fail asset_not_found(id)
+}
+
+/// Read-only view of all entries sorted by ascending logical `id` (deterministic order).
+pub fn AssetRegistry.assets(reg: AssetRegistry) -> [AssetEntry] {
+    reg.entries.view_of()
+}

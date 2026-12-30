@@ -1,0 +1,398 @@
+namespace render_2d
+
+/// Sprite quad geometry and uniform layout constants (see docs/renderer.md).
+pub const SPRITE_QUAD_VERTEX_COUNT: u32 = 4
+pub const SPRITE_QUAD_INDEX_COUNT: u32 = 6
+pub const SPRITE_VERTEX_STRIDE: u32 = 16
+pub const SPRITE_TEXTURE_SLOT: u32 = 0
+pub const SPRITE_UNIFORM_VIEW_PROJ_SLOT: u32 = 0
+pub const SPRITE_UNIFORM_SPRITE_SLOT: u32 = 1
+pub const SPRITE_UNIFORM_VIEW_PROJ_BYTES: u32 = 64
+pub const SPRITE_UNIFORM_SPRITE_BYTES: u32 = 80
+pub const SPRITE_UNIFORM_MODEL_OFFSET: u32 = 0
+pub const SPRITE_UNIFORM_TINT_OFFSET: u32 = 64
+
+/// One sprite instance in the XY world plane (+X right, +Y up, ADR 0004).
+///
+/// - The quad is a 1x1 world-unit square centered at `position`, scaled by `scale`
+///   (world size = |scale|), rotated counter-clockwise by `rotation` radians around +Z.
+/// - Sprites live on the world z = 0 plane, which is depth 0.5 under the default
+///   `Camera2D { near: -1.0, far: 1.0 }` (inside the [0, 1] engine depth range).
+/// - `tint` uses straight alpha; each component must be finite and in [0, 1].
+/// - Draw order is ascending `(layer, order, original input index)`.
+@derive(Copy, Show)
+pub struct Sprite2D {
+    pub texture: core.Handle<render_api.TextureTag>
+    pub position: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 },
+    pub scale: math.Vec2 = math.Vec2 { x: 1.0, y: 1.0 },
+    pub rotation: f32 = 0.0,
+    pub tint: render_api.Color = render_api.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+    pub layer: i32 = 0,
+    pub order: i32 = 0,
+}
+
+/// Creation parameters for `SpriteRenderer2D`.
+pub struct SpriteRendererDesc {
+    pub sampler: render_api.SamplerDesc
+    pub debug_name: str = "",
+}
+
+/// Outcome of `SpriteRenderer2D.draw_frame`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SpriteFrameOutcome {
+    Presented,
+    Skipped,
+}
+
+/// Per-frame parameters for `SpriteRenderer2D.draw_frame`.
+/// `clear_color = None` leaves the pass clear color unset (load existing contents;
+/// `RenderPassDesc.clear_color` defaults to `None`).
+@derive(Copy)
+pub struct SpriteFrameParams {
+    pub camera: Camera2D = Camera2D {},
+    pub clear_color: Option<render_api.Color> = Option.None,
+}
+
+/// Owns the 2D sprite pipeline resources created through a `render_api.Device`:
+/// placeholder vertex/fragment shaders, pipeline, sampler, unit-quad vertex buffer
+/// (4 vertices, 64 bytes) and U16 index buffer (6 indices, 12 bytes).
+/// Destroy explicitly with `SpriteRenderer2D.destroy`.
+pub struct SpriteRenderer2D {
+    debug_name: str,
+    vertex_shader: core.Handle<render_api.ShaderTag>,
+    fragment_shader: core.Handle<render_api.ShaderTag>,
+    pipeline: core.Handle<render_api.PipelineTag>,
+    sampler: core.Handle<render_api.SamplerTag>,
+    vertex_buffer: core.Handle<render_api.BufferTag>,
+    index_buffer: core.Handle<render_api.BufferTag>,
+    destroyed: bool,
+}
+
+pub fn SpriteRenderer2D.is_destroyed(r: SpriteRenderer2D) -> bool {
+    r.destroyed
+}
+
+pub fn SpriteRenderer2D.debug_name(r: SpriteRenderer2D) -> str {
+    r.debug_name.clone()
+}
+
+// Handles stay readable after destroy for identity checks; they are stale once destroyed.
+pub fn SpriteRenderer2D.vertex_shader(r: SpriteRenderer2D) -> core.Handle<render_api.ShaderTag> {
+    r.vertex_shader
+}
+
+pub fn SpriteRenderer2D.fragment_shader(r: SpriteRenderer2D) -> core.Handle<render_api.ShaderTag> {
+    r.fragment_shader
+}
+
+pub fn SpriteRenderer2D.pipeline(r: SpriteRenderer2D) -> core.Handle<render_api.PipelineTag> {
+    r.pipeline
+}
+
+pub fn SpriteRenderer2D.sampler(r: SpriteRenderer2D) -> core.Handle<render_api.SamplerTag> {
+    r.sampler
+}
+
+pub fn SpriteRenderer2D.vertex_buffer(r: SpriteRenderer2D) -> core.Handle<render_api.BufferTag> {
+    r.vertex_buffer
+}
+
+pub fn SpriteRenderer2D.index_buffer(r: SpriteRenderer2D) -> core.Handle<render_api.BufferTag> {
+    r.index_buffer
+}
+
+// ---- Little-endian packing helpers ----
+
+fn push_f32(mut out: Vec<u8>, value: f32) {
+    let bits = std.f32.to_bits(value)
+    out.push((bits & 0xFF).to_u8())
+    out.push(((bits >> 8) & 0xFF).to_u8())
+    out.push(((bits >> 16) & 0xFF).to_u8())
+    out.push(((bits >> 24) & 0xFF).to_u8())
+}
+
+fn push_mat4(mut out: Vec<u8>, m: math.Mat4) {
+    for c in 0..4 {
+        let col = m.cols[c]
+        push_f32(mut out, col.x)
+        push_f32(mut out, col.y)
+        push_f32(mut out, col.z)
+        push_f32(mut out, col.w)
+    }
+}
+
+fn pack_mat4(m: math.Mat4) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    push_mat4(mut out, m)
+    out
+}
+
+/// Unit quad, 4 vertices x (position xy, uv uv) = 64 bytes, counter-clockwise viewed
+/// from +Z: v0 bottom-left (-0.5,-0.5) uv (0,1); v1 bottom-right (0.5,-0.5) uv (1,1);
+/// v2 top-right (0.5,0.5) uv (1,0); v3 top-left (-0.5,0.5) uv (0,0). UV origin is the
+/// texture top-left, so the world top edge (larger Y) uses v = 0.
+fn quad_vertex_bytes() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    push_f32(mut out, -0.5)
+    push_f32(mut out, -0.5)
+    push_f32(mut out, 0.0)
+    push_f32(mut out, 1.0)
+    push_f32(mut out, 0.5)
+    push_f32(mut out, -0.5)
+    push_f32(mut out, 1.0)
+    push_f32(mut out, 1.0)
+    push_f32(mut out, 0.5)
+    push_f32(mut out, 0.5)
+    push_f32(mut out, 1.0)
+    push_f32(mut out, 0.0)
+    push_f32(mut out, -0.5)
+    push_f32(mut out, 0.5)
+    push_f32(mut out, 0.0)
+    push_f32(mut out, 0.0)
+    out
+}
+
+fn sprite_model_matrix(sp: Sprite2D) -> math.Mat4 {
+    let translation = math.Mat4.translation(math.Vec3 { x: sp.position.x, y: sp.position.y, z: 0.0 })
+    let rotation = math.Mat4.rotation_z(sp.rotation)
+    let scaling = math.Mat4.scaling(math.Vec3 { x: sp.scale.x, y: sp.scale.y, z: 1.0 })
+    math.Mat4.mul(math.Mat4.mul(translation, rotation), scaling)
+}
+
+/// Per-sprite uniform payload (80 bytes): model matrix T * Rz * S as 64 column-major
+/// bytes, then tint RGBA as 4 little-endian f32 at offset 64.
+fn pack_sprite_uniform(sp: Sprite2D) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    push_mat4(mut out, sprite_model_matrix(sp))
+    push_f32(mut out, sp.tint.r)
+    push_f32(mut out, sp.tint.g)
+    push_f32(mut out, sp.tint.b)
+    push_f32(mut out, sp.tint.a)
+    out
+}
+
+// ---- Creation / destruction ----
+
+/// Creates the sprite pipeline resources. Shader blobs are 4-byte placeholder markers
+/// (vertex `[1, 2, 3, 4]`, fragment `[5, 6, 7, 8]`, entry point `"main"`); NullRenderer
+/// validates descriptor shape only until the real shader workflow (BE-007) exists.
+///
+/// Pipeline setup: triangle list, cull None, depth test/write off, depth compare
+/// LessOrEqual, straight alpha blend (SrcAlpha / OneMinusSrcAlpha). Vertex layout:
+/// stride 16, attribute 0 Float2 at offset 0 (position), attribute 1 Float2 at offset 8
+/// (uv). Quad vertex buffer = 64 bytes, index buffer = 12 bytes (U16 `[0,1,2, 0,2,3]`).
+pub fn SpriteRenderer2D.create(mut d: render_api.Device, desc: SpriteRendererDesc) -> SpriteRenderer2D fails { core.Error } {
+    let vertex_shader = d.create_shader(render_api.ShaderDesc {
+        stage: render_api.ShaderStage.Vertex,
+        entry_point: "main",
+        code: [1, 2, 3, 4],
+        debug_name: "sprite2d.vertex",
+    })?
+    let fragment_shader = d.create_shader(render_api.ShaderDesc {
+        stage: render_api.ShaderStage.Fragment,
+        entry_point: "main",
+        code: [5, 6, 7, 8],
+        debug_name: "sprite2d.fragment",
+    })?
+    let sampler = d.create_sampler(desc.sampler)?
+    let vertex_buffer = d.create_buffer(render_api.BufferDesc {
+        size: 64,
+        usage: render_api.BufferUsage { vertex: true },
+        debug_name: "sprite2d.quad_vertices",
+    })?
+    let vb_bytes = quad_vertex_bytes()
+    d.write_buffer(vertex_buffer, 0, vb_bytes)?
+    let index_buffer = d.create_buffer(render_api.BufferDesc {
+        size: 12,
+        usage: render_api.BufferUsage { index: true },
+        debug_name: "sprite2d.quad_indices",
+    })?
+    d.write_buffer(index_buffer, 0, [0, 0, 1, 0, 2, 0, 0, 0, 2, 0, 3, 0])?
+    let attributes: Vec<render_api.VertexAttribute> = Vec.new()
+    attributes.push(render_api.VertexAttribute { location: 0, format: render_api.VertexFormat.Float2, offset: 0 })
+    attributes.push(render_api.VertexAttribute { location: 1, format: render_api.VertexFormat.Float2, offset: 8 })
+    let layout = render_api.VertexBufferLayout { stride: SPRITE_VERTEX_STRIDE, attributes }
+    let pipeline = d.create_pipeline(render_api.PipelineDesc {
+        vertex_shader,
+        fragment_shader,
+        vertex_layout: layout,
+        debug_name: "sprite2d",
+    })?
+    SpriteRenderer2D {
+        debug_name: desc.debug_name.clone(),
+        vertex_shader,
+        fragment_shader,
+        pipeline,
+        sampler,
+        vertex_buffer,
+        index_buffer,
+        destroyed: false,
+    }
+}
+
+/// Destroys the pipeline, shaders, sampler and quad buffers owned by this renderer.
+/// Fails INVALID_STATE if already destroyed or while a frame is active (propagated from
+/// the device); a failed destroy leaves `destroyed == false` and propagates the device
+/// error. Destroy order: pipeline, shaders, sampler, vertex buffer, index buffer.
+pub fn SpriteRenderer2D.destroy(mut r: SpriteRenderer2D, mut d: render_api.Device) -> () fails { core.Error } {
+    if r.destroyed {
+        fail core.Error.new(core.ErrorCode.InvalidState, "sprite renderer is already destroyed")
+    }
+    d.destroy_pipeline(r.pipeline)?
+    d.destroy_shader(r.vertex_shader)?
+    d.destroy_shader(r.fragment_shader)?
+    d.destroy_sampler(r.sampler)?
+    d.destroy_buffer(r.vertex_buffer)?
+    d.destroy_buffer(r.index_buffer)?
+    r.destroyed = true
+    ()
+}
+
+// ---- Sorting / validation ----
+
+fn tint_component_valid(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0 && v <= 1.0
+}
+
+fn validate_sprite(sp: Sprite2D, d: render_api.Device) -> () fails { core.Error } {
+    if !std.f32.is_finite(sp.position.x) || !std.f32.is_finite(sp.position.y) {
+        fail core.Error.invalid_argument("sprite position must be finite").with_field("position")
+    }
+    if !std.f32.is_finite(sp.scale.x) || !std.f32.is_finite(sp.scale.y) || sp.scale.x == 0.0 || sp.scale.y == 0.0 {
+        fail core.Error.invalid_argument("sprite scale must be finite and non-zero").with_field("scale")
+    }
+    if !std.f32.is_finite(sp.rotation) {
+        fail core.Error.invalid_argument("sprite rotation must be finite").with_field("rotation")
+    }
+    if !tint_component_valid(sp.tint.r) || !tint_component_valid(sp.tint.g)
+        || !tint_component_valid(sp.tint.b) || !tint_component_valid(sp.tint.a) {
+        fail core.Error.invalid_argument("sprite tint components must be finite and in [0, 1]").with_field("tint")
+    }
+    if d.texture_info(sp.texture).is_none() {
+        fail core.Error.invalid_handle("sprite texture handle is stale, destroyed or out of range").with_field("texture")
+    }
+    ()
+}
+
+fn sprite_before(a: Sprite2D, ai: u32, b: Sprite2D, bi: u32) -> bool {
+    if a.layer != b.layer {
+        return a.layer < b.layer
+    }
+    if a.order != b.order {
+        return a.order < b.order
+    }
+    ai < bi
+}
+
+/// Stable insertion sort of sprite indices by ascending (layer, order, input index).
+fn sorted_sprite_indices(sprites: [Sprite2D]) -> Vec<u32> {
+    let indices: Vec<u32> = Vec.new()
+    let n = sprites.len()
+    for i in 0..n {
+        indices.push(i.to_u32())
+    }
+    let pos = 1
+    while pos < n {
+        let key = indices[pos]
+        let key_sprite = sprites[key.to_u64()]
+        let j = pos
+        while j > 0 && sprite_before(key_sprite, key, sprites[indices[j - 1].to_u64()], indices[j - 1]) {
+            indices[j] = indices[j - 1]
+            j -= 1
+        }
+        indices[j] = key
+        pos += 1
+    }
+    indices
+}
+
+/// Aborts an active frame whose pass is still open: `submit` rejects the open pass with
+/// INVALID_STATE and consumes/aborts the frame. Returns the captured error.
+fn abandon_frame(move f: render_api.Frame, mut d: render_api.Device) -> core.Error {
+    try {
+        f.submit(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success while aborting a frame")
+    } catch { err => err }
+}
+
+// ---- Frame rendering ----
+
+/// Renders `sprites` in one frame:
+/// `begin_frame` -> `begin_pass` (full surface viewport, `params.clear_color`) ->
+/// bind pipeline/quad buffers -> push view-projection (Vertex slot 0, 64 bytes) ->
+/// for each sprite in draw order: push model matrix + tint (Vertex slot 1, 80 bytes),
+/// `bind_texture` (Fragment slot 0, sprite texture + renderer sampler),
+/// `draw_indexed(6, 1)` -> `end_pass` -> `submit` -> `present`.
+///
+/// Sorting: ascending `(layer, order, original input index)` (deterministic and stable).
+/// Sprites stay on world z = 0 (depth 0.5 under the default Camera2D near -1 / far 1).
+/// An empty sprite list still submits a valid pass with zero draws and one view-projection
+/// push. A minimized surface returns `SpriteFrameOutcome.Skipped` (`begin_frame` returned
+/// `None`, one skipped frame counted) before camera/sprite validation runs.
+///
+/// Validation order: destroyed renderer (INVALID_STATE) -> minimized skip -> camera
+/// projection (INVALID_ARGUMENT) -> sprite fields/tint/texture handle in sorted order
+/// (INVALID_ARGUMENT fields position/scale/rotation/tint, INVALID_HANDLE field texture) ->
+/// `begin_frame` device errors. These all happen before encoding, so the device is left
+/// untouched. If an operation fails after the frame began (for example a renderer resource
+/// was destroyed externally), the frame is aborted (not submitted/presented) and the
+/// original error is returned.
+pub fn SpriteRenderer2D.draw_frame(
+    r: SpriteRenderer2D,
+    s: render_api.Surface,
+    mut d: render_api.Device,
+    params: SpriteFrameParams,
+    sprites: [Sprite2D],
+) -> SpriteFrameOutcome fails { core.Error } {
+    if r.destroyed {
+        fail core.Error.new(core.ErrorCode.InvalidState, "sprite renderer has been destroyed")
+    }
+    if s.is_minimized() {
+        match render_api.Surface.begin_frame(s, mut d)? {
+            Option.None => return SpriteFrameOutcome.Skipped,
+            Option.Some(_) => {
+                fail core.Error.new(core.ErrorCode.InvalidState, "minimized surface unexpectedly produced a frame")
+            }
+        }
+    }
+    let width = s.width()
+    let height = s.height()
+    let view_proj = Camera2D.view_projection(params.camera, width, height)?
+    let order = sorted_sprite_indices(sprites)
+    let n = sprites.len()
+    for k in 0..n {
+        let sp = sprites[order[k].to_u64()]
+        validate_sprite(sp, d)?
+    }
+    let frame_opt = render_api.Surface.begin_frame(s, mut d)?
+    match frame_opt {
+        Option.None => return SpriteFrameOutcome.Skipped,
+        Option.Some(f) => {
+            f.begin_pass(mut d, render_api.RenderPassDesc {
+                clear_color: params.clear_color,
+                viewport: render_api.Viewport { x: 0, y: 0, width, height },
+            })?
+            try {
+                f.bind_pipeline(mut d, r.pipeline)?
+                f.bind_vertex_buffer(mut d, 0, r.vertex_buffer, 0)?
+                f.bind_index_buffer(mut d, r.index_buffer, 0, render_api.IndexType.U16)?
+                let vp_bytes = pack_mat4(view_proj)
+                f.push_uniform_data(mut d, render_api.ShaderStage.Vertex, SPRITE_UNIFORM_VIEW_PROJ_SLOT, vp_bytes)?
+                for k in 0..n {
+                    let sp = sprites[order[k].to_u64()]
+                    let sprite_bytes = pack_sprite_uniform(sp)
+                    f.push_uniform_data(mut d, render_api.ShaderStage.Vertex, SPRITE_UNIFORM_SPRITE_SLOT, sprite_bytes)?
+                    f.bind_texture(mut d, render_api.ShaderStage.Fragment, SPRITE_TEXTURE_SLOT, sp.texture, r.sampler)?
+                    f.draw_indexed(mut d, SPRITE_QUAD_INDEX_COUNT, 1)?
+                }
+                f.end_pass(mut d)?
+            } catch { e => {
+                let _abandoned = abandon_frame(move f, mut d)
+                fail e
+            } }
+            f.submit(mut d)?
+            render_api.Surface.present(s, mut d)?
+            SpriteFrameOutcome.Presented
+        }
+    }
+}

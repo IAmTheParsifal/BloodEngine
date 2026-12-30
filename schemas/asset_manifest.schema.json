@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodengine.dev/schemas/asset_manifest.schema.json",
+  "title": "BloodEngine Asset Manifest v1",
+  "description": "Version 1 asset manifest document. This schema covers syntax and field shapes; the manifest loader additionally enforces semantic rules: asset ids are unique within the manifest and match [A-Za-z0-9_-]{1,64}, source paths are relative with '/' separators and no empty, '.' or '..' segments (max 512 bytes), and each source extension must be compatible with its asset type (image: png/jpg/jpeg, audio: wav/ogg, model: gltf/glb, material: json, font: ttf/otf), compared ASCII case-insensitively. Unknown root and asset fields are ignored with warnings by default and rejected in strict mode; this schema uses additionalProperties: true to reflect the lenient default.",
+  "type": "object",
+  "required": ["version", "assets"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Manifest format version. Only version 1 is supported; any other valid integer is rejected with UNSUPPORTED_VERSION."
+    },
+    "assets": {
+      "type": "array",
+      "description": "Asset entries. Parsing preserves input order in the manifest model; serialization emits assets sorted by ascending id.",
+      "items": { "$ref": "#/$defs/asset" }
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "asset": {
+      "type": "object",
+      "required": ["id", "type", "source"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Stable logical asset id used by scenes and runtime code, independent of the source path. Must be unique within the manifest; changing source never changes id."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["image", "audio", "model", "material", "font"],
+          "description": "Asset type (exact lowercase). Determines the accepted source extensions."
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Relative source path using '/' separators. Must not start with '/', contain ':' or '\\', or contain empty, '.' or '..' segments. Final extension must match the asset type (case-insensitive): image png/jpg/jpeg, audio wav/ogg, model gltf/glb, material json, font ttf/otf."
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

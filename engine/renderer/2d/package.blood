@@ -1,5 +1,5 @@
 Package {
     name: "render_2d"
     version: "0.1.0"
-    deps: [Dep { name: "core" }, Dep { name: "math" }]
+    deps: [Dep { name: "core" }, Dep { name: "math" }, Dep { name: "render_api" }]
 }

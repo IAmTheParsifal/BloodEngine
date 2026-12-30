@@ -1,0 +1,558 @@
+namespace assets
+
+fn expected_failure() -> core.Error {
+    core.Error.new(core.ErrorCode.NotFound, "expected failure did not happen")
+}
+
+fn parse_error(text: str, file: str) -> core.Error {
+    try {
+        parse_manifest(text, file)?
+        expected_failure()
+    } catch { e => e }
+}
+
+fn parse_error_with(text: str, file: str, options: ParseOptions) -> core.Error {
+    try {
+        parse_manifest_with(text, file, options)?
+        expected_failure()
+    } catch { e => e }
+}
+
+fn registry_error(manifest: AssetManifest) -> core.Error {
+    try {
+        let _r = AssetRegistry.from_manifest(manifest)?
+        expected_failure()
+    } catch { e => e }
+}
+
+fn source_error(asset_type: str, source: str) -> core.Error {
+    let text = "{\"version\":1,\"assets\":[{\"id\":\"hero\",\"type\":\"${asset_type}\",\"source\":\"${source}\"}]}"
+    parse_error(text, "manifests/bad.json")
+}
+
+fn has_file(e: core.Error, want: str) -> bool {
+    if e.context.file is .Some(f) {
+        return f == want
+    }
+    false
+}
+
+fn has_field(e: core.Error, want: str) -> bool {
+    if e.context.field is .Some(f) {
+        return f == want
+    }
+    false
+}
+
+fn has_asset(e: core.Error, want: str) -> bool {
+    if e.context.asset is .Some(v) {
+        return v == want
+    }
+    false
+}
+
+const SAMPLE_MANIFEST: str = "{\"assets\":[{\"source\":\"textures/player.png\",\"id\":\"player_texture\",\"type\":\"image\"},{\"id\":\"music_theme\",\"type\":\"audio\",\"source\":\"audio/theme.ogg\"},{\"id\":\"hero_model\",\"type\":\"model\",\"source\":\"models/hero.glb\"},{\"id\":\"metal\",\"type\":\"material\",\"source\":\"materials/metal.json\"},{\"id\":\"ui_font\",\"type\":\"font\",\"source\":\"fonts/ui.ttf\"},{\"id\":\"logo\",\"type\":\"image\",\"source\":\"textures/logo.jpg\"}],\"version\":1}"
+
+const CANONICAL_MANIFEST: str = "{\"version\":1,\"assets\":[{\"id\":\"hero_model\",\"type\":\"model\",\"source\":\"models/hero.glb\"},{\"id\":\"logo\",\"type\":\"image\",\"source\":\"textures/logo.jpg\"},{\"id\":\"metal\",\"type\":\"material\",\"source\":\"materials/metal.json\"},{\"id\":\"music_theme\",\"type\":\"audio\",\"source\":\"audio/theme.ogg\"},{\"id\":\"player_texture\",\"type\":\"image\",\"source\":\"textures/player.png\"},{\"id\":\"ui_font\",\"type\":\"font\",\"source\":\"fonts/ui.ttf\"}]}"
+
+test "parse validates manifest and round-trips deterministically" {
+    let manifest = parse_manifest(SAMPLE_MANIFEST, "manifests/main.json")?
+    assert manifest.assets.len() == 6
+    assert manifest.assets[0].id == "player_texture"
+    assert manifest.assets[0].asset_type == AssetType.Image
+    assert manifest.assets[0].source == "textures/player.png"
+    assert manifest.assets[1].id == "music_theme"
+    assert manifest.assets[1].asset_type == AssetType.Audio
+    assert manifest.assets[2].asset_type == AssetType.Model
+    assert manifest.assets[3].asset_type == AssetType.Material
+    assert manifest.assets[4].asset_type == AssetType.Font
+    assert manifest.assets[5].asset_type == AssetType.Image
+
+    let canonical = serialize_manifest(manifest)
+    assert canonical == CANONICAL_MANIFEST
+    let reparsed = parse_manifest(canonical, "manifests/main.json")?
+    assert reparsed.assets.len() == 6
+    assert serialize_manifest(reparsed) == canonical
+    assert reparsed.assets[0].id == "hero_model"
+    assert reparsed.assets[5].id == "ui_font"
+}
+
+test "all asset types and extensions are accepted case-insensitively" {
+    assert AssetType.Image.as_str() == "image"
+    assert AssetType.Audio.as_str() == "audio"
+    assert AssetType.Model.as_str() == "model"
+    assert AssetType.Material.as_str() == "material"
+    assert AssetType.Font.as_str() == "font"
+
+    assert AssetType.parse("image") is .Some(AssetType.Image)
+    assert AssetType.parse("audio") is .Some(AssetType.Audio)
+    assert AssetType.parse("model") is .Some(AssetType.Model)
+    assert AssetType.parse("material") is .Some(AssetType.Material)
+    assert AssetType.parse("font") is .Some(AssetType.Font)
+    assert AssetType.parse("Image").is_none()
+    assert AssetType.parse("video").is_none()
+    assert AssetType.parse("").is_none()
+
+    assert AssetType.Image.extensions() == "png, jpg, jpeg"
+    assert AssetType.Audio.extensions() == "wav, ogg"
+    assert AssetType.Model.extensions() == "gltf, glb"
+    assert AssetType.Material.extensions() == "json"
+    assert AssetType.Font.extensions() == "ttf, otf"
+
+    assert AssetType.Image.accepts_extension("png")
+    assert AssetType.Image.accepts_extension("PNG")
+    assert AssetType.Image.accepts_extension("jpg")
+    assert AssetType.Image.accepts_extension("jpeg")
+    assert !AssetType.Image.accepts_extension("gif")
+    assert AssetType.Audio.accepts_extension("wav")
+    assert AssetType.Audio.accepts_extension("OGG")
+    assert !AssetType.Audio.accepts_extension("mp3")
+    assert AssetType.Model.accepts_extension("gltf")
+    assert AssetType.Model.accepts_extension("GLB")
+    assert !AssetType.Model.accepts_extension("obj")
+    assert AssetType.Material.accepts_extension("json")
+    assert !AssetType.Material.accepts_extension("txt")
+    assert AssetType.Font.accepts_extension("ttf")
+    assert AssetType.Font.accepts_extension("OTF")
+    assert !AssetType.Font.accepts_extension("woff")
+
+    let text = "{\"version\":1,\"assets\":[{\"id\":\"img_png\",\"type\":\"image\",\"source\":\"a/b.PNG\"},{\"id\":\"img_jpg\",\"type\":\"image\",\"source\":\"a/b.JPG\"},{\"id\":\"img_jpeg\",\"type\":\"image\",\"source\":\"a/b.JpEg\"},{\"id\":\"audio_wav\",\"type\":\"audio\",\"source\":\"s/x.WAV\"},{\"id\":\"audio_ogg\",\"type\":\"audio\",\"source\":\"s/x.Ogg\"},{\"id\":\"model_gltf\",\"type\":\"model\",\"source\":\"m/x.gltf\"},{\"id\":\"model_glb\",\"type\":\"model\",\"source\":\"m/x.GLB\"},{\"id\":\"material_json\",\"type\":\"material\",\"source\":\"mat/x.JSON\"},{\"id\":\"font_ttf\",\"type\":\"font\",\"source\":\"f/x.TTF\"},{\"id\":\"font_otf\",\"type\":\"font\",\"source\":\"f/x.otf\"}]}"
+    let manifest = parse_manifest(text, "manifests/ext.json")?
+    assert manifest.assets.len() == 10
+    assert manifest.assets[0].asset_type == AssetType.Image
+    assert manifest.assets[0].source == "a/b.PNG"
+    assert manifest.assets[9].asset_type == AssetType.Font
+    let round = serialize_manifest(manifest)
+    assert serialize_manifest(parse_manifest(round, "manifests/ext.json")?) == round
+}
+
+test "serialization is independent of asset input order" {
+    let reversed = "{\"version\":1,\"assets\":[{\"id\":\"ui_font\",\"type\":\"font\",\"source\":\"fonts/ui.ttf\"},{\"id\":\"player_texture\",\"type\":\"image\",\"source\":\"textures/player.png\"},{\"id\":\"music_theme\",\"type\":\"audio\",\"source\":\"audio/theme.ogg\"},{\"id\":\"metal\",\"type\":\"material\",\"source\":\"materials/metal.json\"},{\"id\":\"logo\",\"type\":\"image\",\"source\":\"textures/logo.jpg\"},{\"id\":\"hero_model\",\"type\":\"model\",\"source\":\"models/hero.glb\"}]}"
+    let manifest = parse_manifest(reversed, "manifests/reversed.json")?
+    assert serialize_manifest(manifest) == CANONICAL_MANIFEST
+}
+
+test "empty and hand-built manifests serialize deterministically" {
+    let empty = parse_manifest("{\"version\":1,\"assets\":[]}", "manifests/empty.json")?
+    assert empty.assets.len() == 0
+    assert serialize_manifest(empty) == "{\"version\":1,\"assets\":[]}"
+    let empty_again = parse_manifest(serialize_manifest(empty), "manifests/empty.json")?
+    assert empty_again.assets.len() == 0
+
+    let built = AssetManifest.new()
+    built.assets.push(AssetEntry.new("zeta", AssetType.Font, "fonts/z.ttf"))
+    built.assets.push(AssetEntry.new("alpha", AssetType.Image, "textures/a.png"))
+    let json = serialize_manifest(built)
+    assert json == "{\"version\":1,\"assets\":[{\"id\":\"alpha\",\"type\":\"image\",\"source\":\"textures/a.png\"},{\"id\":\"zeta\",\"type\":\"font\",\"source\":\"fonts/z.ttf\"}]}"
+    let parsed = parse_manifest(json, "manifests/built.json")?
+    assert parsed.assets.len() == 2
+    assert parsed.assets[0].id == "alpha"
+    assert parsed.assets[1].id == "zeta"
+    assert parsed.assets[1].asset_type == AssetType.Font
+
+    let registry = AssetRegistry.from_manifest(built)?
+    assert registry.len() == 2
+    let alpha = registry.resolve("alpha")?
+    assert alpha.asset_type == AssetType.Image
+    assert alpha.source == "textures/a.png"
+    let listed = registry.assets()
+    assert listed[0].id == "alpha"
+    assert listed[1].id == "zeta"
+}
+
+test "unknown fields warn in lenient mode and fail in strict mode" {
+    let text = "{\"version\":1,\"extra_root\":true,\"assets\":[{\"id\":\"hero\",\"type\":\"image\",\"source\":\"textures/hero.png\",\"tags\":[\"a\"]}]}"
+    let outcome = parse_manifest_with(text, "manifests/hero.json", ParseOptions {})?
+    assert outcome.manifest.assets.len() == 1
+    assert outcome.manifest.assets[0].source == "textures/hero.png"
+    assert outcome.warnings.len() == 2
+
+    assert outcome.warnings[0].code == core.ErrorCode.UnknownField
+    assert has_field(outcome.warnings[0], "extra_root")
+    assert has_file(outcome.warnings[0], "manifests/hero.json")
+    assert outcome.warnings[0].context.asset.is_none()
+
+    assert outcome.warnings[1].code == core.ErrorCode.UnknownField
+    assert has_field(outcome.warnings[1], "assets[0].tags")
+    assert has_file(outcome.warnings[1], "manifests/hero.json")
+    assert has_asset(outcome.warnings[1], "hero")
+
+    let plain = parse_manifest(text, "manifests/hero.json")?
+    assert plain.assets.len() == 1
+
+    let strict_root = parse_error_with(text, "manifests/hero.json", ParseOptions { strict: true })
+    assert strict_root.code == core.ErrorCode.UnknownField
+    assert has_field(strict_root, "extra_root")
+    assert has_file(strict_root, "manifests/hero.json")
+    assert strict_root.context.asset.is_none()
+
+    let asset_unknown = "{\"version\":1,\"assets\":[{\"id\":\"hero\",\"type\":\"image\",\"source\":\"textures/hero.png\",\"tags\":[\"a\"]}]}"
+    let strict_asset = parse_error_with(asset_unknown, "manifests/hero.json", ParseOptions { strict: true })
+    assert strict_asset.code == core.ErrorCode.UnknownField
+    assert has_field(strict_asset, "assets[0].tags")
+    assert has_asset(strict_asset, "hero")
+    assert has_file(strict_asset, "manifests/hero.json")
+
+    let strict_helper = try {
+        parse_manifest_strict(asset_unknown, "manifests/hero.json")?
+        expected_failure()
+    } catch { e => e }
+    assert strict_helper.code == core.ErrorCode.UnknownField
+    assert has_field(strict_helper, "assets[0].tags")
+    assert has_asset(strict_helper, "hero")
+
+    let strict_ok = parse_manifest_strict(SAMPLE_MANIFEST, "manifests/main.json")?
+    assert strict_ok.assets.len() == 6
+}
+
+test "malformed JSON, root and version errors are structured" {
+    let bad_json = parse_error("{\"version\":", "manifests/broken.json")
+    assert bad_json.code == core.ErrorCode.MalformedJson
+    assert has_file(bad_json, "manifests/broken.json")
+
+    let not_object = parse_error("[]", "manifests/root.json")
+    assert not_object.code == core.ErrorCode.MalformedField
+    assert has_file(not_object, "manifests/root.json")
+
+    let no_version = parse_error("{}", "manifests/v.json")
+    assert no_version.code == core.ErrorCode.MissingField
+    assert has_field(no_version, "version")
+    assert has_file(no_version, "manifests/v.json")
+
+    let no_assets = parse_error("{\"version\":1}", "manifests/a.json")
+    assert no_assets.code == core.ErrorCode.MissingField
+    assert has_field(no_assets, "assets")
+
+    let version_type = parse_error("{\"version\":\"1\",\"assets\":[]}", "manifests/v.json")
+    assert version_type.code == core.ErrorCode.MalformedField
+    assert has_field(version_type, "version")
+    assert has_file(version_type, "manifests/v.json")
+
+    let version_fraction = parse_error("{\"version\":1.5,\"assets\":[]}", "manifests/v.json")
+    assert version_fraction.code == core.ErrorCode.MalformedField
+    assert has_field(version_fraction, "version")
+
+    let version_zero = parse_error("{\"version\":0,\"assets\":[]}", "manifests/v.json")
+    assert version_zero.code == core.ErrorCode.UnsupportedVersion
+    assert has_field(version_zero, "version")
+
+    let version_two = parse_error("{\"version\":2,\"assets\":[]}", "manifests/v.json")
+    assert version_two.code == core.ErrorCode.UnsupportedVersion
+    assert has_field(version_two, "version")
+    assert has_file(version_two, "manifests/v.json")
+
+    let assets_type = parse_error("{\"version\":1,\"assets\":{}}", "manifests/a.json")
+    assert assets_type.code == core.ErrorCode.MalformedField
+    assert has_field(assets_type, "assets")
+
+    let asset_not_object = parse_error("{\"version\":1,\"assets\":[42]}", "manifests/a.json")
+    assert asset_not_object.code == core.ErrorCode.MalformedField
+    assert has_field(asset_not_object, "assets[0]")
+}
+
+test "missing and malformed asset fields report field and asset context" {
+    let no_id = parse_error("{\"version\":1,\"assets\":[{\"type\":\"image\",\"source\":\"a.png\"}]}", "manifests/f.json")
+    assert no_id.code == core.ErrorCode.MissingField
+    assert has_field(no_id, "assets[0].id")
+    assert no_id.context.asset.is_none()
+    assert has_file(no_id, "manifests/f.json")
+
+    let id_type = parse_error("{\"version\":1,\"assets\":[{\"id\":7,\"type\":\"image\",\"source\":\"a.png\"}]}", "manifests/f.json")
+    assert id_type.code == core.ErrorCode.MalformedField
+    assert has_field(id_type, "assets[0].id")
+
+    let no_type = parse_error("{\"version\":1,\"assets\":[{\"id\":\"hero\",\"source\":\"a.png\"}]}", "manifests/f.json")
+    assert no_type.code == core.ErrorCode.MissingField
+    assert has_field(no_type, "assets[0].type")
+    assert has_asset(no_type, "hero")
+    assert has_file(no_type, "manifests/f.json")
+
+    let type_wrong = parse_error("{\"version\":1,\"assets\":[{\"id\":\"hero\",\"type\":5,\"source\":\"a.png\"}]}", "manifests/f.json")
+    assert type_wrong.code == core.ErrorCode.MalformedField
+    assert has_field(type_wrong, "assets[0].type")
+    assert has_asset(type_wrong, "hero")
+
+    let unknown_type = parse_error("{\"version\":1,\"assets\":[{\"id\":\"hero\",\"type\":\"video\",\"source\":\"a.png\"}]}", "manifests/f.json")
+    assert unknown_type.code == core.ErrorCode.MalformedField
+    assert has_field(unknown_type, "assets[0].type")
+    assert has_asset(unknown_type, "hero")
+    assert unknown_type.message.contains("unknown asset type")
+
+    let no_source = parse_error("{\"version\":1,\"assets\":[{\"id\":\"hero\",\"type\":\"image\"}]}", "manifests/f.json")
+    assert no_source.code == core.ErrorCode.MissingField
+    assert has_field(no_source, "assets[0].source")
+    assert has_asset(no_source, "hero")
+
+    let source_wrong = parse_error("{\"version\":1,\"assets\":[{\"id\":\"hero\",\"type\":\"image\",\"source\":9}]}", "manifests/f.json")
+    assert source_wrong.code == core.ErrorCode.MalformedField
+    assert has_field(source_wrong, "assets[0].source")
+    assert has_asset(source_wrong, "hero")
+
+    let duplicate = parse_error("{\"version\":1,\"assets\":[{\"id\":\"hero\",\"type\":\"image\",\"source\":\"a.png\"},{\"id\":\"hero\",\"type\":\"audio\",\"source\":\"b.wav\"}]}", "manifests/f.json")
+    assert duplicate.code == core.ErrorCode.DuplicateId
+    assert has_field(duplicate, "assets[1].id")
+    assert has_asset(duplicate, "hero")
+    assert has_file(duplicate, "manifests/f.json")
+}
+
+test "asset id rules reject paths, whitespace and overlong ids" {
+    let max_id = std.text.repeat("a", MAX_ASSET_ID_LEN)
+    let valid_text = "{\"version\":1,\"assets\":[{\"id\":\"${max_id}\",\"type\":\"image\",\"source\":\"a.png\"},{\"id\":\"2d_tiles\",\"type\":\"image\",\"source\":\"a.png\"},{\"id\":\"_x-9\",\"type\":\"image\",\"source\":\"a.png\"}]}"
+    let valid = parse_manifest(valid_text, "manifests/ids.json")?
+    assert valid.assets.len() == 3
+    assert valid.assets[0].id == max_id
+    assert valid.assets[1].id == "2d_tiles"
+    assert valid.assets[2].id == "_x-9"
+
+    let empty_id = parse_error("{\"version\":1,\"assets\":[{\"id\":\"\",\"type\":\"image\",\"source\":\"a.png\"}]}", "manifests/ids.json")
+    assert empty_id.code == core.ErrorCode.MalformedField
+    assert has_field(empty_id, "assets[0].id")
+    assert empty_id.context.asset.is_none()
+
+    let space_id = parse_error("{\"version\":1,\"assets\":[{\"id\":\"has space\",\"type\":\"image\",\"source\":\"a.png\"}]}", "manifests/ids.json")
+    assert space_id.code == core.ErrorCode.MalformedField
+    assert has_field(space_id, "assets[0].id")
+    assert has_asset(space_id, "has space")
+
+    let slash_id = parse_error("{\"version\":1,\"assets\":[{\"id\":\"a/b\",\"type\":\"image\",\"source\":\"a.png\"}]}", "manifests/ids.json")
+    assert slash_id.code == core.ErrorCode.MalformedField
+    assert has_field(slash_id, "assets[0].id")
+    assert has_asset(slash_id, "a/b")
+
+    let backslash_id = parse_error("{\"version\":1,\"assets\":[{\"id\":\"a\\\\b\",\"type\":\"image\",\"source\":\"a.png\"}]}", "manifests/ids.json")
+    assert backslash_id.code == core.ErrorCode.MalformedField
+    assert has_field(backslash_id, "assets[0].id")
+    assert has_asset(backslash_id, "a\\b")
+
+    let dot_id = parse_error("{\"version\":1,\"assets\":[{\"id\":\"a.png\",\"type\":\"image\",\"source\":\"a.png\"}]}", "manifests/ids.json")
+    assert dot_id.code == core.ErrorCode.MalformedField
+    assert has_field(dot_id, "assets[0].id")
+
+    let colon_id = parse_error("{\"version\":1,\"assets\":[{\"id\":\"a:b\",\"type\":\"image\",\"source\":\"a.png\"}]}", "manifests/ids.json")
+    assert colon_id.code == core.ErrorCode.MalformedField
+    assert has_field(colon_id, "assets[0].id")
+
+    let bang_id = parse_error("{\"version\":1,\"assets\":[{\"id\":\"bad!\",\"type\":\"image\",\"source\":\"a.png\"}]}", "manifests/ids.json")
+    assert bang_id.code == core.ErrorCode.MalformedField
+    assert has_field(bang_id, "assets[0].id")
+
+    let long_id = std.text.repeat("a", MAX_ASSET_ID_LEN + 1)
+    let long_text = "{\"version\":1,\"assets\":[{\"id\":\"${long_id}\",\"type\":\"image\",\"source\":\"a.png\"}]}"
+    let too_long = parse_error(long_text, "manifests/ids.json")
+    assert too_long.code == core.ErrorCode.MalformedField
+    assert has_field(too_long, "assets[0].id")
+    assert has_asset(too_long, long_id)
+}
+
+test "source path rules and extension compatibility are enforced" {
+    let empty_source = source_error("image", "")
+    assert empty_source.code == core.ErrorCode.MalformedField
+    assert has_field(empty_source, "assets[0].source")
+    assert has_asset(empty_source, "hero")
+    assert has_file(empty_source, "manifests/bad.json")
+
+    let absolute = source_error("image", "/textures/hero.png")
+    assert absolute.code == core.ErrorCode.MalformedField
+    assert has_field(absolute, "assets[0].source")
+    assert absolute.message.contains("relative")
+
+    let backslash = parse_error("{\"version\":1,\"assets\":[{\"id\":\"hero\",\"type\":\"image\",\"source\":\"textures\\\\hero.png\"}]}", "manifests/bad.json")
+    assert backslash.code == core.ErrorCode.MalformedField
+    assert has_field(backslash, "assets[0].source")
+
+    let drive = source_error("image", "C:/textures/hero.png")
+    assert drive.code == core.ErrorCode.MalformedField
+    assert has_field(drive, "assets[0].source")
+
+    let traversal = source_error("image", "textures/../hero.png")
+    assert traversal.code == core.ErrorCode.MalformedField
+    assert has_field(traversal, "assets[0].source")
+
+    let dot_segment = source_error("image", "./hero.png")
+    assert dot_segment.code == core.ErrorCode.MalformedField
+    assert has_field(dot_segment, "assets[0].source")
+
+    let double_slash = source_error("image", "textures//hero.png")
+    assert double_slash.code == core.ErrorCode.MalformedField
+    assert has_field(double_slash, "assets[0].source")
+
+    let trailing_slash = source_error("image", "textures/")
+    assert trailing_slash.code == core.ErrorCode.MalformedField
+    assert has_field(trailing_slash, "assets[0].source")
+
+    let uri = source_error("image", "http://example/hero.png")
+    assert uri.code == core.ErrorCode.MalformedField
+    assert has_field(uri, "assets[0].source")
+
+    let missing_ext = source_error("image", "textures/hero")
+    assert missing_ext.code == core.ErrorCode.MalformedField
+    assert has_field(missing_ext, "assets[0].source")
+    assert missing_ext.message.contains("png, jpg, jpeg")
+
+    let image_gif = source_error("image", "textures/hero.gif")
+    assert image_gif.code == core.ErrorCode.MalformedField
+    assert has_field(image_gif, "assets[0].source")
+    assert has_asset(image_gif, "hero")
+
+    let audio_png = source_error("audio", "textures/hero.png")
+    assert audio_png.code == core.ErrorCode.MalformedField
+    assert has_field(audio_png, "assets[0].source")
+    assert audio_png.message.contains("wav, ogg")
+
+    let model_obj = source_error("model", "models/hero.obj")
+    assert model_obj.code == core.ErrorCode.MalformedField
+    assert has_field(model_obj, "assets[0].source")
+
+    let material_txt = source_error("material", "materials/hero.txt")
+    assert material_txt.code == core.ErrorCode.MalformedField
+    assert has_field(material_txt, "assets[0].source")
+
+    let font_woff = source_error("font", "fonts/hero.woff")
+    assert font_woff.code == core.ErrorCode.MalformedField
+    assert has_field(font_woff, "assets[0].source")
+
+    let backup_ext = source_error("image", "textures/hero.png.bak")
+    assert backup_ext.code == core.ErrorCode.MalformedField
+    assert has_field(backup_ext, "assets[0].source")
+
+    let max_source = std.text.concat(std.text.repeat("a", MAX_SOURCE_PATH_LEN - 4), ".png")
+    assert max_source.len() == MAX_SOURCE_PATH_LEN
+    let max_text = "{\"version\":1,\"assets\":[{\"id\":\"hero\",\"type\":\"image\",\"source\":\"${max_source}\"}]}"
+    let accepted = parse_manifest(max_text, "manifests/long.json")?
+    assert accepted.assets[0].source.len() == MAX_SOURCE_PATH_LEN
+
+    let long_source = std.text.concat(std.text.repeat("a", MAX_SOURCE_PATH_LEN - 3), ".png")
+    assert long_source.len() == MAX_SOURCE_PATH_LEN + 1
+    let too_long = source_error("image", long_source)
+    assert too_long.code == core.ErrorCode.MalformedField
+    assert has_field(too_long, "assets[0].source")
+
+    let nested = parse_manifest("{\"version\":1,\"assets\":[{\"id\":\"hero\",\"type\":\"image\",\"source\":\"textures/sub.dir/hero.PNG\"}]}", "manifests/ok.json")?
+    assert nested.assets[0].source == "textures/sub.dir/hero.PNG"
+}
+
+test "registry resolves logical ids independently of source paths" {
+    let manifest = parse_manifest(SAMPLE_MANIFEST, "manifests/main.json")?
+    let registry = AssetRegistry.from_manifest(manifest)?
+    assert registry.len() == 6
+    assert !registry.is_empty()
+    assert registry.contains("player_texture")
+    assert !registry.contains("missing_asset")
+
+    let texture = registry.resolve("player_texture")?
+    assert texture.id == "player_texture"
+    assert texture.asset_type == AssetType.Image
+    assert texture.source == "textures/player.png"
+
+    let logo = registry.resolve("logo")?
+    assert logo.asset_type == AssetType.Image
+    assert logo.source == "textures/logo.jpg"
+
+    let audio = registry.resolve("music_theme")?
+    assert audio.asset_type == AssetType.Audio
+    assert audio.source == "audio/theme.ogg"
+
+    if registry.lookup("hero_model") is .Some(m) {
+        assert m.asset_type == AssetType.Model
+        assert m.source == "models/hero.glb"
+    } else {
+        assert false
+    }
+    assert registry.lookup("missing_asset").is_none()
+
+    let listed = registry.assets()
+    assert listed.len() == 6
+    assert listed[0].id == "hero_model"
+    assert listed[1].id == "logo"
+    assert listed[2].id == "metal"
+    assert listed[3].id == "music_theme"
+    assert listed[4].id == "player_texture"
+    assert listed[5].id == "ui_font"
+
+    let missing = try {
+        registry.resolve("missing_asset")?
+        expected_failure()
+    } catch { e => e }
+    assert missing.code == core.ErrorCode.AssetNotFound
+    assert has_asset(missing, "missing_asset")
+    assert missing.context.file.is_none()
+    assert missing.message.contains("missing_asset")
+    assert missing.suggestion.is_some()
+
+    let empty = AssetRegistry.new()
+    assert empty.len() == 0
+    assert empty.is_empty()
+    assert !empty.contains("anything")
+    assert empty.assets().len() == 0
+    assert empty.lookup("anything").is_none()
+    let empty_err = try {
+        empty.resolve("anything")?
+        expected_failure()
+    } catch { e => e }
+    assert empty_err.code == core.ErrorCode.AssetNotFound
+    assert has_asset(empty_err, "anything")
+}
+
+test "source rebind keeps the same logical id and updates resolution" {
+    let v1_text = "{\"version\":1,\"assets\":[{\"id\":\"hero_portrait\",\"type\":\"image\",\"source\":\"textures/old/hero.png\"},{\"id\":\"theme\",\"type\":\"audio\",\"source\":\"audio/theme.wav\"}]}"
+    let v1 = parse_manifest(v1_text, "manifests/v1.json")?
+    let reg1 = AssetRegistry.from_manifest(v1)?
+    let before = reg1.resolve("hero_portrait")?
+    assert before.id == "hero_portrait"
+    assert before.source == "textures/old/hero.png"
+
+    let v2_text = "{\"version\":1,\"assets\":[{\"id\":\"hero_portrait\",\"type\":\"image\",\"source\":\"textures/new/hero_final.jpg\"},{\"id\":\"theme\",\"type\":\"audio\",\"source\":\"audio/theme.ogg\"}]}"
+    let v2 = parse_manifest(v2_text, "manifests/v2.json")?
+    let reg2 = AssetRegistry.from_manifest(v2)?
+    let after = reg2.resolve("hero_portrait")?
+    assert after.id == before.id
+    assert after.id == "hero_portrait"
+    assert after.asset_type == AssetType.Image
+    assert after.source == "textures/new/hero_final.jpg"
+    assert reg2.contains("hero_portrait")
+    let theme_after = reg2.resolve("theme")?
+    assert theme_after.source == "audio/theme.ogg"
+
+    // The earlier registry remains valid with its own snapshot of the source path.
+    let old_still = reg1.resolve("hero_portrait")?
+    assert old_still.id == "hero_portrait"
+    assert old_still.source == "textures/old/hero.png"
+
+    // Logical ids are unchanged in serialized manifests across the source rename.
+    let canon1 = serialize_manifest(v1)
+    let canon2 = serialize_manifest(v2)
+    assert canon1.contains("\"id\":\"hero_portrait\"")
+    assert canon2.contains("\"id\":\"hero_portrait\"")
+    assert canon1 != canon2
+}
+
+test "registry rejects invalid or duplicate hand-built manifests" {
+    let dup = AssetManifest.new()
+    dup.assets.push(AssetEntry.new("dup", AssetType.Image, "textures/a.png"))
+    dup.assets.push(AssetEntry.new("dup", AssetType.Image, "textures/b.png"))
+    let dup_err = registry_error(dup)
+    assert dup_err.code == core.ErrorCode.DuplicateId
+    assert has_field(dup_err, "assets[1].id")
+    assert has_asset(dup_err, "dup")
+
+    let bad_source = AssetManifest.new()
+    bad_source.assets.push(AssetEntry.new("hero", AssetType.Audio, "textures/hero.png"))
+    let source_err = registry_error(bad_source)
+    assert source_err.code == core.ErrorCode.MalformedField
+    assert has_field(source_err, "assets[0].source")
+    assert has_asset(source_err, "hero")
+
+    let bad_id = AssetManifest.new()
+    bad_id.assets.push(AssetEntry.new("bad id", AssetType.Image, "textures/hero.png"))
+    let id_err = registry_error(bad_id)
+    assert id_err.code == core.ErrorCode.MalformedField
+    assert has_field(id_err, "assets[0].id")
+    assert has_asset(id_err, "bad id")
+
+    let bad_absolute = AssetManifest.new()
+    bad_absolute.assets.push(AssetEntry.new("hero", AssetType.Image, "/textures/hero.png"))
+    let abs_err = registry_error(bad_absolute)
+    assert abs_err.code == core.ErrorCode.MalformedField
+    assert has_field(abs_err, "assets[0].source")
+    assert has_asset(abs_err, "hero")
+}

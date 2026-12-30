@@ -10,7 +10,7 @@ and `docs/contracts/m0_spike_contract.md` §6.
 |---|---|---|---|
 | `engine/renderer/api/` | `render_api` | Implemented (pure Blood, VM-testable) | `core`, `math` |
 | `engine/renderer/common/` | `render_common` | Deferred (BE-051+) | `core`, `math`, `render_api` |
-| `engine/renderer/2d/` | `render_2d` | Camera math implemented (BE-060); sprites/batching deferred (BE-061+) | `core`, `math` |
+| `engine/renderer/2d/` | `render_2d` | Camera math (BE-060) + sprite draw path (BE-061); batching/atlas/text deferred | `core`, `math`, `render_api` |
 | `engine/renderer/3d/` | `render_3d` | Perspective camera math implemented (BE-070); mesh path deferred (BE-071+) | `core`, `math` |
 | `engine/renderer/sdl_gpu/` | `render_sdlgpu` | Blocked (BE-006/BE-055: SDL3 not available) | `platform`, `core`, `math`, `render_api`, `render_common` |
 
@@ -244,14 +244,145 @@ non-finite or zero-length (`rotation`); `fov_y` non-finite or outside the open i
 
 ### Deferred camera work
 
-- 2D: sprite/quad draw path, sorting/batching, camera rotation/zoom-to-fit/smoothing, pixel
-  snapping, sub-viewport rectangles (camera helpers currently take a pixel viewport size).
+- 2D: batching/atlas/text, camera rotation/zoom-to-fit/smoothing, pixel snapping, sub-viewport
+  rectangles (camera helpers currently take a pixel viewport size). The 2D sprite/quad draw path
+  is implemented in `engine/renderer/2d/sprite.blood` (see below).
 - 3D: mesh draw path, depth resources, frustum culling (BE-077), 3D orthographic/off-axis or
   stereo projection variants, quaternion Euler helpers, camera controls.
 - Backend clip-space conversion (Y flip, depth remap) and viewport origin handling remain in
   `render_sdlgpu` (BE-055/BE-006); no backend-specific logic exists in the camera packages.
-- `render_2d` / `render_3d` do not yet depend on `render_api` types; wiring camera data into
-  frame/pass encoding and draw packets is deferred to the sprite/mesh draw tasks.
+- `render_2d` now depends on `render_api` (sprite path) and feeds `Camera2D.view_projection`
+  into frame uniform data; `render_3d` does not depend on `render_api` yet (mesh path BE-071).
+
+## 2D sprite path (`render_2d` sprite, BE-061)
+
+`engine/renderer/2d/sprite.blood` (package `render_2d`, deps `core`, `math`, `render_api`)
+draws sprites through `render_api` `Device`/`Surface`/`Frame` and is verified headlessly against
+NullRenderer recorded frames. No SDL/GPU/native types are involved.
+
+### Sprite instance (`Sprite2D`)
+
+`Sprite2D { texture: Handle<TextureTag>, position: Vec2 = (0, 0), scale: Vec2 = (1, 1), rotation: f32 = 0.0, tint: Color = (1, 1, 1, 1), layer: i32 = 0, order: i32 = 0 }` (`Copy`, `Show`).
+
+- World space: XY plane, +X right, +Y up (ADR 0004). The quad is a 1x1 world-unit square
+  centered at `position`, scaled by `scale` (world size = |scale|; negative scale mirrors),
+  rotated counter-clockwise by `rotation` radians around +Z:
+  `model = T(position.x, position.y, 0) * Rz(rotation) * S(scale.x, scale.y, 1)`.
+- Depth: sprites stay on the world z = 0 plane. Under the default `Camera2D { near: -1, far: 1 }`
+  the view-projection maps world z = 0 to depth 0.5 (inside the [0, 1] engine depth range);
+  with other camera near/far values the world z = 0 plane keeps
+  `depth = (0 - near) / (far - near)`. The sprite pipeline has depth test/write off; layering is
+  expressed purely by sorted draw order.
+- Tint: straight alpha RGBA; each component must be finite and in [0, 1]
+  (`Color.rgba(r, g, b, a)`); default is opaque white. The pipeline uses straight-alpha blending
+  (`SrcAlpha` / `OneMinusSrcAlpha`).
+- Texture: a live `render_api` texture handle sampled with the renderer's sampler at Fragment
+  slot 0.
+- Sorting: deterministic ascending `(layer, order, original input index)` (stable insertion
+  sort; the input index breaks layer/order ties so equal keys keep input order).
+
+### Renderer (`SpriteRenderer2D`)
+
+Owns the pipeline resources created through the device:
+
+- `SpriteRenderer2D.create(mut d, SpriteRendererDesc { sampler: SamplerDesc, debug_name = "" })`
+  creates 2 shaders (placeholder blobs: vertex `[1, 2, 3, 4]`, fragment `[5, 6, 7, 8]`, entry
+  point `"main"`), 1 sampler, 1 vertex buffer, 1 index buffer and 1 pipeline. Placeholder shader
+  bytes are CPU-side markers only; NullRenderer validates descriptor shape only until the real
+  shader workflow (BE-007) exists.
+- Pipeline setup: triangle list, cull `None`, depth test off, depth write off, depth compare
+  `LessOrEqual`, blend `Alpha` (straight alpha), target = swapchain format.
+- Vertex layout: interleaved stride 16 bytes; attribute 0 `Float2` at offset 0 (position),
+  attribute 1 `Float2` at offset 8 (uv). Vertex buffer = 64 bytes for 4 vertices (unit quad
+  centered at origin, counter-clockwise viewed from +Z): v0 (-0.5, -0.5) uv (0, 1);
+  v1 (0.5, -0.5) uv (1, 1); v2 (0.5, 0.5) uv (1, 0); v3 (-0.5, 0.5) uv (0, 0). UV origin is
+  the texture top-left, so the world top edge (larger Y) uses v = 0 (no upside-down mapping).
+- Index buffer = 12 bytes, U16 indices `[0, 1, 2, 0, 2, 3]`, bound with `IndexType.U16`.
+- `SpriteRenderer2D.destroy(mut r, mut d)` releases pipeline, shaders, sampler, vertex buffer and
+  index buffer (in that order) and sets `is_destroyed() == true`. Double destroy or destroy
+  while a frame is active fails `INVALID_STATE`; device handle errors propagate and leave
+  `destroyed == false`.
+- Accessors: `is_destroyed`, `debug_name`, `pipeline`, `sampler`, `vertex_shader`,
+  `fragment_shader`, `vertex_buffer`, `index_buffer` (handles stay readable after destroy for
+  identity checks but are stale).
+
+### Frame encoding (`SpriteRenderer2D.draw_frame`)
+
+`draw_frame(r, s: Surface, mut d: Device, params: SpriteFrameParams { camera, clear_color = None }, sprites: [Sprite2D]) -> SpriteFrameOutcome fails { core.Error }`
+
+The viewport is the full surface pixel size (`Viewport { 0, 0, width, height }`). `params.clear_color`
+becomes `RenderPassDesc.clear_color` (`None` leaves it unset = load/keep contents).
+
+Flow: `begin_frame` → `begin_pass` (clear color, full viewport) → `bind_pipeline` →
+`bind_vertex_buffer(0, vb, 0)` → `bind_index_buffer(ib, 0, IndexType.U16)` → push view-projection
+(Vertex slot 0, 64 bytes) → for each sprite in sorted order: push model + tint (Vertex slot 1,
+80 bytes), `bind_texture(Fragment, slot 0, sprite.texture, renderer.sampler)`,
+`draw_indexed(6, 1)` → `end_pass` → `submit` → `present`.
+
+Uniform layout (little-endian f32, column-major matrices):
+
+- Push 0 (Vertex slot 0, 64 bytes): `Camera2D.view_projection(camera, width, height)` — 16 f32,
+  column 0 x,y,z,w then column 1, etc. Engine clip depth [0, 1] is preserved (default camera:
+  column 2 z = -0.5, column 3 z = 0.5, so world z = 0 maps to depth 0.5).
+- Push 1..N (Vertex slot 1, 80 bytes each): model matrix (bytes 0..63) + tint RGBA
+  (bytes 64, 68, 72, 76 = offsets `SPRITE_UNIFORM_TINT_OFFSET + 0/4/8/12`).
+
+Per frame: 1 + N uniform pushes (64 + 80·N bytes; each push ≤ `MAX_PUSH_UNIFORM_BYTES = 128`,
+slots 0/1 ≤ `MAX_UNIFORM_SLOTS = 4`, texture slot 0 ≤ `MAX_TEXTURE_SLOTS = 8`). An empty sprite
+list still submits a valid pass with 0 draws, 0 texture bindings and one view-projection push.
+Constants: `SPRITE_QUAD_VERTEX_COUNT = 4`, `SPRITE_QUAD_INDEX_COUNT = 6`,
+`SPRITE_VERTEX_STRIDE = 16`, `SPRITE_TEXTURE_SLOT = 0`, `SPRITE_UNIFORM_VIEW_PROJ_SLOT = 0`,
+`SPRITE_UNIFORM_SPRITE_SLOT = 1`, `SPRITE_UNIFORM_VIEW_PROJ_BYTES = 64`,
+`SPRITE_UNIFORM_SPRITE_BYTES = 80`, `SPRITE_UNIFORM_MODEL_OFFSET = 0`,
+`SPRITE_UNIFORM_TINT_OFFSET = 64`.
+
+Outcome and error rules:
+
+- `SpriteFrameOutcome.Presented` on success; `SpriteFrameOutcome.Skipped` when the surface is
+  minimized (width or height 0): `begin_frame` returned `None`, one skipped frame is counted,
+  and camera/sprite/texture validation is skipped (skip precedes validation).
+- Validation before `begin_frame` (device untouched, no frame begun, `validation_errors`
+  unchanged):
+  - destroyed renderer → `INVALID_STATE` (fieldless, actionable message);
+  - camera errors propagate from `Camera2D.view_projection` (`INVALID_ARGUMENT`, camera fields
+    such as `center`, `ortho_height`, `near`, `far`, `viewport_width`, `viewport_height`);
+  - per sprite in sorted order: non-finite position (`INVALID_ARGUMENT` field `position`),
+    scale non-finite or zero (`scale`), rotation non-finite (`rotation`), tint component
+    non-finite or outside [0, 1] (`tint`), dead/stale/out-of-range texture handle
+    (`INVALID_HANDLE` field `texture`);
+  - `begin_frame`/`present` device errors (detached surface, frame already active, etc.)
+    propagate unchanged.
+- Errors after `begin_frame` (for example a renderer resource was destroyed externally): the
+  frame is aborted (open-pass `submit` rejection aborts it; nothing is submitted, presented or
+  recorded) and the original error is returned. The abort adds one `validation_errors` count on
+  top of the failing operation, and the device stays reusable.
+- Sprite-level validation errors do not increment `RenderStats.validation_errors` (only
+  render_api-level rejections do).
+
+### NullRenderer recorded-frame assertions
+
+For one `draw_frame` with N sprites the NullRenderer records: one pass (`clear_color` from
+params, `depth_test = false`, full-surface viewport, `first_draw = 0`, `draw_count = N`,
+`first_uniform = 0`, `uniform_count = 1 + N`, `first_texture = 0`, `texture_count = N`); N indexed
+draws in sorted order (pipeline, quad vertex/index buffers with offset 0, `index_type = Some(U16)`,
+`index_count = 6`, `instance_count = 1`, `texture`/`sampler` snapshots); N texture bindings
+(Fragment, slot 0, sorted texture + renderer sampler); uniform push 0 = view-projection bytes;
+uniform pushes 1..N = per-sprite model + tint bytes. Counters: `frames_begun`/`frames_submitted`/
+`frames_presented` +1, `passes` +1, `draws` +N, `indices` +6N, `uniform_pushes` +(1 + N),
+`uniform_push_bytes` +(64 + 80N), `texture_binds` +N. Buffer metadata after create: vertex buffer
+64 bytes and index buffer 12 bytes, one write each (`buffer_writes = 2`, `buffer_write_bytes = 76`).
+
+Tests (`engine/renderer/2d/sprite_tests.blood`, `-k render.sprite`) decode the recorded uniform
+bytes back to f32 and compare with `Camera2D.view_projection` and expected model matrices
+(including a +90° rotated sprite, an explicit default-camera 800x600 scene, and position/tint
+checks that prove draw order), verify draw/binding order across layer/order/input-index ties,
+deterministic repeated frames, empty-list frames, minimized skips, every validation error path,
+destroyed-renderer reuse, external-resource abort with device reuse, and zero leaks after
+`SpriteRenderer2D.destroy` + `Device.destroy`.
+
+Deferred for the 2D path: batching (BE-062; one draw per sprite here), texture atlases
+(BE-064), animation data (BE-065), tilemaps (BE-066), text (BE-067), separate anchor/pivot or
+size fields, camera rotation, real shader compilation and the SDL_GPU backend (BE-055).
 
 ## Known limitations / deferred pieces
 
@@ -270,8 +401,11 @@ non-finite or zero-length (`rotation`); `fov_y` non-finite or outside the open i
   (BE-051+/BE-055).
 - Shader stage/handle correspondence and shader blob validation beyond non-empty checks:
   deferred (BE-051+).
-- 2D sprite/mesh draw paths, batching, render graph, multi-frame-in-flight, offscreen targets
-  and lighting: deferred (BE-061/BE-071/BE-060+).
+- 2D batching/atlases/tilemaps/text (BE-062..BE-067), 3D mesh draw path (BE-071), render graph,
+  multi-frame-in-flight, offscreen targets and lighting: deferred (BE-060+).
+- NullRenderer does not store uploaded quad vertex/index bytes, so the sprite tests verify
+  buffer sizes/write counters and uniform payload bytes, not vertex/index buffer contents; real
+  shader execution and vertex layout validation are deferred to the SDL_GPU backend (BE-055).
 - A failed `submit` with an open pass aborts the frame (the frame token is consumed); the
   device is immediately reusable. A failed `begin_frame` does not consume anything.
 - `Surface` and `RenderPassDesc` are `Copy`; pending frames are still protected by the device

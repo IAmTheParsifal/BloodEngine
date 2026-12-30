@@ -1,0 +1,805 @@
+﻿namespace render_2d
+
+fn make_sprite_texture(mut d: render_api.Device, w: u32, h: u32) -> core.Handle<render_api.TextureTag> fails { core.Error } {
+    d.create_texture(render_api.TextureDesc { width: w, height: h, format: render_api.TextureFormat.Rgba8Unorm })?
+}
+
+fn decode_f32(data: [u8], offset: u64) -> f32 {
+    let b0 = data[offset].to_u32()
+    let b1 = data[offset + 1].to_u32()
+    let b2 = data[offset + 2].to_u32()
+    let b3 = data[offset + 3].to_u32()
+    std.f32.from_bits(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn expect_sprite_invalid(e: core.Error, field: str) -> () {
+    assert e.code == core.ErrorCode.InvalidArgument
+    match e.context.field {
+        Option.Some(f) => assert f == field,
+        Option.None => assert false,
+    }
+}
+
+fn expect_sprite_handle(e: core.Error, field: str) -> () {
+    assert e.code == core.ErrorCode.InvalidHandle
+    match e.context.field {
+        Option.Some(f) => assert f == field,
+        Option.None => assert false,
+    }
+}
+
+fn frame_uniform_bytes(d: render_api.Device, frame: u64, index: u32) -> Vec<u8> {
+    let got = d.frame_uniform_data(frame, index)
+    match got {
+        Option.Some(data) => data,
+        Option.None => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+fn expected_model(sp: Sprite2D) -> math.Mat4 {
+    let translation = math.Mat4.translation(math.Vec3 { x: sp.position.x, y: sp.position.y, z: 0.0 })
+    let rotation = math.Mat4.rotation_z(sp.rotation)
+    let scaling = math.Mat4.scaling(math.Vec3 { x: sp.scale.x, y: sp.scale.y, z: 1.0 })
+    math.Mat4.mul(math.Mat4.mul(translation, rotation), scaling)
+}
+
+fn assert_vec4_bytes(data: [u8], offset: u64, v: math.Vec4) -> () {
+    assert math.approx_eq(decode_f32(data, offset), v.x, 1.0e-4)
+    assert math.approx_eq(decode_f32(data, offset + 4), v.y, 1.0e-4)
+    assert math.approx_eq(decode_f32(data, offset + 8), v.z, 1.0e-4)
+    assert math.approx_eq(decode_f32(data, offset + 12), v.w, 1.0e-4)
+}
+
+fn assert_mat4_bytes(data: [u8], offset: u64, m: math.Mat4) -> () {
+    for c in 0..4 {
+        assert_vec4_bytes(data, offset + c * 16, m.cols[c])
+    }
+}
+
+fn assert_draw(
+    d: render_api.Device,
+    frame: u64,
+    index: u32,
+    r: SpriteRenderer2D,
+    tex: core.Handle<render_api.TextureTag>,
+) -> () {
+    let got = d.frame_draw(frame, index)
+    match got {
+        Option.Some(rec) => {
+            assert rec.pipeline == r.pipeline()
+            assert rec.indexed
+            assert rec.index_count == SPRITE_QUAD_INDEX_COUNT
+            assert rec.instance_count == 1
+            assert rec.vertex_count == 0
+            assert rec.vertex_offset == 0
+            assert rec.index_offset == 0
+            match rec.index_type {
+                Option.Some(it) => assert it == render_api.IndexType.U16,
+                Option.None => assert false,
+            }
+            match rec.vertex_buffer {
+                Option.Some(vb) => assert vb == r.vertex_buffer(),
+                Option.None => assert false,
+            }
+            match rec.index_buffer {
+                Option.Some(ib) => assert ib == r.index_buffer(),
+                Option.None => assert false,
+            }
+            match rec.texture {
+                Option.Some(tx) => assert tx == tex,
+                Option.None => assert false,
+            }
+            match rec.sampler {
+                Option.Some(sx) => assert sx == r.sampler(),
+                Option.None => assert false,
+            }
+        }
+        Option.None => {
+            assert false
+        }
+    }
+}
+
+fn assert_binding(
+    d: render_api.Device,
+    frame: u64,
+    index: u32,
+    r: SpriteRenderer2D,
+    tex: core.Handle<render_api.TextureTag>,
+) -> () {
+    let got = d.frame_texture_binding(frame, index)
+    match got {
+        Option.Some(b) => {
+            assert b.stage == render_api.ShaderStage.Fragment
+            assert b.slot == SPRITE_TEXTURE_SLOT
+            assert b.texture == tex
+            assert b.sampler == r.sampler()
+        }
+        Option.None => {
+            assert false
+        }
+    }
+}
+
+fn assert_view_proj_uniform(d: render_api.Device, frame: u64, camera: Camera2D, w: u32, h: u32) -> () fails { core.Error } {
+    let expected = Camera2D.view_projection(camera, w, h)?
+    let u = d.frame_uniform(frame, 0)
+    match u {
+        Option.Some(u) => {
+            assert u.stage == render_api.ShaderStage.Vertex
+            assert u.slot == SPRITE_UNIFORM_VIEW_PROJ_SLOT
+            assert u.offset == 0
+            assert u.size == SPRITE_UNIFORM_VIEW_PROJ_BYTES
+        }
+        Option.None => {
+            assert false
+        }
+    }
+    let data = frame_uniform_bytes(d, frame, 0)
+    assert data.len() == 64
+    assert_mat4_bytes(data, 0, expected)
+}
+
+fn assert_sprite_uniform(
+    d: render_api.Device,
+    frame: u64,
+    push_index: u32,
+    model: math.Mat4,
+    tint: render_api.Color,
+) -> () {
+    let u = d.frame_uniform(frame, push_index)
+    match u {
+        Option.Some(u) => {
+            assert u.stage == render_api.ShaderStage.Vertex
+            assert u.slot == SPRITE_UNIFORM_SPRITE_SLOT
+            assert u.offset == SPRITE_UNIFORM_VIEW_PROJ_BYTES + (push_index - 1) * SPRITE_UNIFORM_SPRITE_BYTES
+            assert u.size == SPRITE_UNIFORM_SPRITE_BYTES
+        }
+        Option.None => {
+            assert false
+        }
+    }
+    let data = frame_uniform_bytes(d, frame, push_index)
+    assert data.len() == SPRITE_UNIFORM_SPRITE_BYTES.to_u64()
+    assert_mat4_bytes(data, 0, model)
+    assert math.approx_eq(decode_f32(data, 64), tint.r, 1.0e-4)
+    assert math.approx_eq(decode_f32(data, 68), tint.g, 1.0e-4)
+    assert math.approx_eq(decode_f32(data, 72), tint.b, 1.0e-4)
+    assert math.approx_eq(decode_f32(data, 76), tint.a, 1.0e-4)
+}
+
+fn assert_single_pass(
+    d: render_api.Device,
+    frame: u64,
+    w: u32,
+    h: u32,
+    clear: Option<render_api.Color>,
+    draws: u32,
+    uniforms: u32,
+    textures: u32,
+) -> () {
+    assert d.frame_pass_count(frame) == 1
+    let got = d.frame_pass(frame, 0)
+    match got {
+        Option.Some(p) => {
+            assert !p.depth_test
+            assert p.viewport == render_api.Viewport { x: 0, y: 0, width: w, height: h }
+            match clear {
+                Option.Some(c) => {
+                    match p.clear_color {
+                        Option.Some(pc) => {
+                            assert math.approx_eq(pc.r, c.r, math.TOLERANCE)
+                            assert math.approx_eq(pc.g, c.g, math.TOLERANCE)
+                            assert math.approx_eq(pc.b, c.b, math.TOLERANCE)
+                            assert math.approx_eq(pc.a, c.a, math.TOLERANCE)
+                        }
+                        Option.None => {
+                            assert false
+                        }
+                    }
+                }
+                Option.None => {
+                    assert p.clear_color.is_none()
+                }
+            }
+            assert p.first_draw == 0
+            assert p.draw_count == draws
+            assert p.first_uniform == 0
+            assert p.uniform_count == uniforms
+            assert p.first_texture == 0
+            assert p.texture_count == textures
+        }
+        Option.None => {
+            assert false
+        }
+    }
+}
+
+test "render.sprite draw_frame records sorted draws uniforms and texture bindings" {
+    let d = render_api.NullRenderer.create_device(render_api.DeviceDesc {})
+    let s = render_api.NullRenderer.create_surface(mut d, 800, 600, render_api.SurfaceDesc {})?
+    let r = SpriteRenderer2D.create(mut d, SpriteRendererDesc { sampler: render_api.SamplerDesc {}, debug_name: "sprites.test" })?
+    assert r.debug_name() == "sprites.test"
+    assert !r.is_destroyed()
+
+    // Renderer resources: 2 shaders, 1 pipeline, 1 sampler, 2 buffers with uploads (64 + 12 bytes).
+    let st0 = d.stats()
+    assert st0.buffers.live == 2
+    assert st0.buffers.created == 2
+    assert st0.shaders.live == 2
+    assert st0.shaders.created == 2
+    assert st0.pipelines.live == 1
+    assert st0.samplers.live == 1
+    assert st0.buffer_writes == 2
+    assert st0.buffer_write_bytes == 76
+    assert st0.validation_errors == 0
+    match d.buffer_info(r.vertex_buffer()) {
+        Option.Some(bi) => {
+            assert bi.size == 64
+            assert bi.usage.vertex
+            assert !bi.usage.index
+            assert bi.writes == 1
+            assert bi.bytes_written == 64
+        }
+        Option.None => {
+            assert false
+        }
+    }
+    match d.buffer_info(r.index_buffer()) {
+        Option.Some(bi) => {
+            assert bi.size == 12
+            assert bi.usage.index
+            assert !bi.usage.vertex
+            assert bi.writes == 1
+            assert bi.bytes_written == 12
+        }
+        Option.None => {
+            assert false
+        }
+    }
+
+    let t_a = make_sprite_texture(mut d, 2, 2)?
+    let t_b = make_sprite_texture(mut d, 2, 2)?
+    let t_c = make_sprite_texture(mut d, 2, 2)?
+    let t_d = make_sprite_texture(mut d, 2, 2)?
+
+    // Input order deliberately differs from draw order; ties are broken by input index.
+    let sp_d = Sprite2D {
+        texture: t_b,
+        position: math.Vec2 { x: 10.0, y: 0.0 },
+        layer: 1,
+        order: -3,
+        tint: render_api.Color.rgba(1.0, 0.0, 0.0, 1.0),
+    }
+    let sp_a = Sprite2D {
+        texture: t_a,
+        position: math.Vec2 { x: -2.0, y: 1.0 },
+        scale: math.Vec2 { x: 2.0, y: 3.0 },
+        layer: 0,
+        order: 5,
+        tint: render_api.Color.rgba(0.0, 1.0, 0.0, 0.5),
+    }
+    let sp_b = Sprite2D {
+        texture: t_c,
+        position: math.Vec2 { x: 0.5, y: -1.0 },
+        rotation: std.f32.PI * 0.5,
+        layer: 0,
+        order: 5,
+        tint: render_api.Color.rgba(0.0, 0.0, 1.0, 1.0),
+    }
+    let sp_c = Sprite2D {
+        texture: t_d,
+        position: math.Vec2 { x: 4.0, y: 4.0 },
+        layer: 0,
+        order: 9,
+        tint: render_api.Color.rgba(0.25, 0.5, 0.75, 1.0),
+    }
+
+    let clear = render_api.Color.rgba(0.1, 0.2, 0.3, 1.0)
+    let cam = Camera2D {}
+    let params = SpriteFrameParams { camera: cam, clear_color: Option.Some(clear) }
+    let outcome = r.draw_frame(s, mut d, params, [sp_d, sp_a, sp_b, sp_c])?
+    assert outcome == SpriteFrameOutcome.Presented
+
+    let st = d.stats()
+    assert st.frames_begun == 1
+    assert st.frames_submitted == 1
+    assert st.frames_presented == 1
+    assert st.frames_skipped == 0
+    assert st.passes == 1
+    assert st.draws == 4
+    assert st.vertices == 0
+    assert st.indices == 24
+    assert st.uniform_pushes == 5
+    assert st.uniform_push_bytes == 384
+    assert st.texture_binds == 4
+    assert st.validation_errors == 0
+    assert d.frame_count() == 1
+    assert d.frame_draw_count(0) == 4
+    assert d.frame_uniform_count(0) == 5
+    assert d.frame_texture_binding_count(0) == 4
+
+    // Pass: full surface viewport, clear color from params, ranges for 4 draws / 5 pushes / 4 bindings.
+    assert_single_pass(d, 0, 800, 600, Option.Some(clear), 4, 5, 4)
+
+    // Draws and texture bindings follow sorted order: A (layer 0 order 5), B (layer 0 order 5,
+    // later input index), C (layer 0 order 9), D (layer 1).
+    assert_draw(d, 0, 0, r, t_a)
+    assert_draw(d, 0, 1, r, t_c)
+    assert_draw(d, 0, 2, r, t_d)
+    assert_draw(d, 0, 3, r, t_b)
+    assert_binding(d, 0, 0, r, t_a)
+    assert_binding(d, 0, 1, r, t_c)
+    assert_binding(d, 0, 2, r, t_d)
+    assert_binding(d, 0, 3, r, t_b)
+
+    // Uniform push 0 = view-projection matrix for the 800x600 viewport.
+    assert_view_proj_uniform(d, 0, cam, 800, 600)?
+    let vp_data = frame_uniform_bytes(d, 0, 0)
+    // Known scene values for the default camera: 60 px/unit, half extents 20/3 x 5.
+    assert math.approx_eq(decode_f32(vp_data, 0), 0.15, 1.0e-4)
+    assert math.approx_eq(decode_f32(vp_data, 20), 0.2, 1.0e-4)
+    // Default near = -1 / far = 1: z scale -0.5 (column 2, z), z bias 0.5 (column 3, z).
+    assert math.approx_eq(decode_f32(vp_data, 40), -0.5, 1.0e-5)
+    assert math.approx_eq(decode_f32(vp_data, 56), 0.5, 1.0e-5)
+    // World z = 0 plane maps to depth 0.5 (inside [0, 1], in front of the camera).
+    let depth_z0 = decode_f32(vp_data, 40) * 0.0 + decode_f32(vp_data, 56)
+    assert math.approx_eq(depth_z0, 0.5, 1.0e-5)
+
+    // Per-sprite pushes 1..4: Vertex slot 1, 80 bytes each, matching the sorted sprites.
+    assert_sprite_uniform(d, 0, 1, expected_model(sp_a), sp_a.tint)
+    assert_sprite_uniform(d, 0, 2, expected_model(sp_b), sp_b.tint)
+    assert_sprite_uniform(d, 0, 3, expected_model(sp_c), sp_c.tint)
+    assert_sprite_uniform(d, 0, 4, expected_model(sp_d), sp_d.tint)
+
+    // Explicit decode of the first sprite (A): T(-2,1) * I * S(2,3) and tint (0,1,0,0.5).
+    let a_data = frame_uniform_bytes(d, 0, 1)
+    assert a_data.len() == 80
+    assert math.approx_eq(decode_f32(a_data, 0), 2.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(a_data, 4), 0.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(a_data, 20), 3.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(a_data, 40), 1.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(a_data, 48), -2.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(a_data, 52), 1.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(a_data, 60), 1.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(a_data, 64), 0.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(a_data, 68), 1.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(a_data, 72), 0.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(a_data, 76), 0.5, 1.0e-5)
+
+    // Explicit decode of the rotated sprite (B): rotation +90 degrees around +Z maps
+    // local +X to world +Y (column 0 = (0, 1)) and local +Y to world -X (column 1 = (-1, 0)).
+    let b_data = frame_uniform_bytes(d, 0, 2)
+    assert math.approx_eq(decode_f32(b_data, 0), 0.0, 1.0e-4)
+    assert math.approx_eq(decode_f32(b_data, 4), 1.0, 1.0e-4)
+    assert math.approx_eq(decode_f32(b_data, 16), -1.0, 1.0e-4)
+    assert math.approx_eq(decode_f32(b_data, 20), 0.0, 1.0e-4)
+    assert math.approx_eq(decode_f32(b_data, 48), 0.5, 1.0e-4)
+    assert math.approx_eq(decode_f32(b_data, 52), -1.0, 1.0e-4)
+    assert math.approx_eq(decode_f32(b_data, 64), 0.0, 1.0e-4)
+    assert math.approx_eq(decode_f32(b_data, 72), 1.0, 1.0e-4)
+
+    // Positions of C and D prove the per-sprite push order matches the draw order.
+    let c_data = frame_uniform_bytes(d, 0, 3)
+    assert math.approx_eq(decode_f32(c_data, 48), 4.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(c_data, 52), 4.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(c_data, 76), 1.0, 1.0e-5)
+    let d_data = frame_uniform_bytes(d, 0, 4)
+    assert math.approx_eq(decode_f32(d_data, 48), 10.0, 1.0e-5)
+    assert math.approx_eq(decode_f32(d_data, 52), 0.0, 1.0e-5)
+
+    // Push records: offsets are contiguous 64-byte view-projection + 80-byte sprite payloads.
+    match d.frame_uniform(0, 4) {
+        Option.Some(u) => {
+            assert u.stage == render_api.ShaderStage.Vertex
+            assert u.slot == SPRITE_UNIFORM_SPRITE_SLOT
+            assert u.offset == 304
+            assert u.size == 80
+        }
+        Option.None => {
+            assert false
+        }
+    }
+    // Out-of-range accessors.
+    assert d.frame_uniform(0, 5).is_none()
+    assert d.frame_uniform_data(0, 5).is_none()
+    assert d.frame_texture_binding(0, 4).is_none()
+    assert d.frame_draw(0, 4).is_none()
+
+    // Cleanup: every renderer resource is released and nothing leaks.
+    r.destroy(mut d)?
+    assert r.is_destroyed()
+    let st1 = d.stats()
+    assert st1.buffers.live == 0
+    assert st1.buffers.destroyed == 2
+    assert st1.shaders.live == 0
+    assert st1.shaders.destroyed == 2
+    assert st1.pipelines.live == 0
+    assert st1.pipelines.destroyed == 1
+    assert st1.samplers.live == 0
+    assert st1.samplers.destroyed == 1
+    assert st1.validation_errors == 0
+
+    d.destroy_texture(t_a)?
+    d.destroy_texture(t_b)?
+    d.destroy_texture(t_c)?
+    d.destroy_texture(t_d)?
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+    assert final.frames_presented == 1
+    assert final.buffer_writes == 2
+    assert final.buffer_write_bytes == 76
+}
+
+test "render.sprite repeated frames are deterministic and an empty list is valid" {
+    let d = render_api.NullRenderer.create_device(render_api.DeviceDesc {})
+    let s = render_api.NullRenderer.create_surface(mut d, 320, 200, render_api.SurfaceDesc {})?
+    let r = SpriteRenderer2D.create(mut d, SpriteRendererDesc { sampler: render_api.SamplerDesc {} })?
+    let t_a = make_sprite_texture(mut d, 2, 2)?
+    let t_b = make_sprite_texture(mut d, 2, 2)?
+
+    let sp_top = Sprite2D {
+        texture: t_b,
+        position: math.Vec2 { x: 1.0, y: 2.0 },
+        layer: 1,
+        tint: render_api.Color.rgba(1.0, 0.25, 0.5, 0.75),
+    }
+    let sp_bottom = Sprite2D {
+        texture: t_a,
+        position: math.Vec2 { x: -1.5, y: 0.5 },
+        rotation: 0.3,
+        order: 2,
+        tint: render_api.Color.rgba(0.1, 0.2, 0.3, 0.4),
+    }
+    let params = SpriteFrameParams { camera: Camera2D {} }
+
+    // Frame 0.
+    let o0 = r.draw_frame(s, mut d, params, [sp_top, sp_bottom])?
+    assert o0 == SpriteFrameOutcome.Presented
+    assert_single_pass(d, 0, 320, 200, Option.None, 2, 3, 2)
+    assert_draw(d, 0, 0, r, t_a)
+    assert_draw(d, 0, 1, r, t_b)
+    assert_binding(d, 0, 0, r, t_a)
+    assert_binding(d, 0, 1, r, t_b)
+    let vp0 = frame_uniform_bytes(d, 0, 0)
+    let sprite0 = frame_uniform_bytes(d, 0, 1)
+    let st0 = d.stats()
+    assert st0.frames_begun == 1
+    assert st0.frames_submitted == 1
+    assert st0.frames_presented == 1
+    assert st0.draws == 2
+    assert st0.indices == 12
+    assert st0.uniform_pushes == 3
+    assert st0.uniform_push_bytes == 224
+    assert st0.texture_binds == 2
+    assert st0.validation_errors == 0
+
+    // Frame 1: identical call produces identical records and cumulative deterministic counters.
+    let o1 = r.draw_frame(s, mut d, params, [sp_top, sp_bottom])?
+    assert o1 == SpriteFrameOutcome.Presented
+    assert_single_pass(d, 1, 320, 200, Option.None, 2, 3, 2)
+    assert_draw(d, 1, 0, r, t_a)
+    assert_draw(d, 1, 1, r, t_b)
+    assert_binding(d, 1, 0, r, t_a)
+    assert_binding(d, 1, 1, r, t_b)
+    assert_view_proj_uniform(d, 1, Camera2D {}, 320, 200)?
+    assert_sprite_uniform(d, 1, 1, expected_model(sp_bottom), sp_bottom.tint)
+    assert_sprite_uniform(d, 1, 2, expected_model(sp_top), sp_top.tint)
+    let vp1 = frame_uniform_bytes(d, 1, 0)
+    let sprite1 = frame_uniform_bytes(d, 1, 1)
+    assert bytes_equal(vp0, vp1)
+    assert bytes_equal(sprite0, sprite1)
+    let st1 = d.stats()
+    assert st1.frames_begun == 2
+    assert st1.frames_submitted == 2
+    assert st1.frames_presented == 2
+    assert st1.passes == 2
+    assert st1.draws == 4
+    assert st1.indices == 24
+    assert st1.uniform_pushes == 6
+    assert st1.uniform_push_bytes == 448
+    assert st1.texture_binds == 4
+    assert st1.validation_errors == 0
+    assert d.frame_count() == 2
+
+    // Empty sprite list: still a valid frame with one pass, zero draws, one view-projection push.
+    let empty: [Sprite2D] = []
+    let o2 = r.draw_frame(s, mut d, params, empty)?
+    assert o2 == SpriteFrameOutcome.Presented
+    assert_single_pass(d, 2, 320, 200, Option.None, 0, 1, 0)
+    assert d.frame_draw_count(2) == 0
+    assert d.frame_uniform_count(2) == 1
+    assert d.frame_texture_binding_count(2) == 0
+    assert d.frame_draw(2, 0).is_none()
+    assert_view_proj_uniform(d, 2, Camera2D {}, 320, 200)?
+    let vp2 = frame_uniform_bytes(d, 2, 0)
+    assert bytes_equal(vp0, vp2)
+    let st2 = d.stats()
+    assert st2.frames_begun == 3
+    assert st2.frames_submitted == 3
+    assert st2.frames_presented == 3
+    assert st2.passes == 3
+    assert st2.draws == 4
+    assert st2.indices == 24
+    assert st2.uniform_pushes == 7
+    assert st2.uniform_push_bytes == 512
+    assert st2.texture_binds == 4
+    assert st2.validation_errors == 0
+
+    r.destroy(mut d)?
+    d.destroy_texture(t_a)?
+    d.destroy_texture(t_b)?
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+}
+
+test "render.sprite validation errors leave the device clean and minimized surfaces skip" {
+    let d = render_api.NullRenderer.create_device(render_api.DeviceDesc {})
+    let s = render_api.NullRenderer.create_surface(mut d, 800, 600, render_api.SurfaceDesc {})?
+    let r = SpriteRenderer2D.create(mut d, SpriteRendererDesc { sampler: render_api.SamplerDesc {} })?
+    let t_ok = make_sprite_texture(mut d, 2, 2)?
+    let t_dead = make_sprite_texture(mut d, 2, 2)?
+    d.destroy_texture(t_dead)?
+    let bogus_tex: core.Handle<render_api.TextureTag> = core.Handle.new(99, 1)
+
+    let sp_ok = Sprite2D { texture: t_ok }
+
+    // Invalid camera fails before any frame is acquired.
+    let e_cam = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams { camera: Camera2D { ortho_height: 0.0 } }, [sp_ok])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_invalid(e_cam, "ortho_height")
+    let e_cam2 = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams { camera: Camera2D { near: 2.0, far: 1.0 } }, [sp_ok])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_invalid(e_cam2, "far")
+
+    // Invalid sprite fields fail before any frame is acquired.
+    let sp_pos = Sprite2D { texture: t_ok, position: math.Vec2 { x: std.f32.NAN, y: 0.0 } }
+    let e_pos = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_pos])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_invalid(e_pos, "position")
+
+    let sp_zero = Sprite2D { texture: t_ok, scale: math.Vec2 { x: 0.0, y: 1.0 } }
+    let e_zero = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_zero])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_invalid(e_zero, "scale")
+
+    let sp_scale_nan = Sprite2D { texture: t_ok, scale: math.Vec2 { x: 1.0, y: std.f32.INFINITY } }
+    let e_scale = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_scale_nan])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_invalid(e_scale, "scale")
+
+    let sp_rot = Sprite2D { texture: t_ok, rotation: std.f32.NAN }
+    let e_rot = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_rot])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_invalid(e_rot, "rotation")
+
+    let sp_tint = Sprite2D { texture: t_ok, tint: render_api.Color.rgba(1.5, 0.0, 0.0, 1.0) }
+    let e_tint = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_tint])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_invalid(e_tint, "tint")
+
+    let sp_tint_nan = Sprite2D { texture: t_ok, tint: render_api.Color.rgba(0.0, 0.0, 0.0, std.f32.NAN) }
+    let e_tint_nan = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_tint_nan])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_invalid(e_tint_nan, "tint")
+
+    // Dead and out-of-range texture handles fail INVALID_HANDLE before any frame is acquired.
+    let sp_dead = Sprite2D { texture: t_dead }
+    let e_dead = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_dead])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_handle(e_dead, "texture")
+
+    let sp_bogus = Sprite2D { texture: bogus_tex }
+    let e_bogus = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_bogus])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_handle(e_bogus, "texture")
+
+    // Validation runs in sorted draw order: the layer-0 sprite is reported before the layer-1 one.
+    let sp_layer1_bad = Sprite2D { texture: t_ok, layer: 1, position: math.Vec2 { x: std.f32.NAN, y: 0.0 } }
+    let sp_layer0_bad = Sprite2D { texture: t_ok, layer: 0, tint: render_api.Color.rgba(2.0, 0.0, 0.0, 1.0) }
+    let e_order = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_layer1_bad, sp_layer0_bad])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_invalid(e_order, "tint")
+    // Reversed roles and input order: the layer-0 position error wins over the layer-1 tint error.
+    let sp_layer0_pos_bad = Sprite2D { texture: t_ok, layer: 0, position: math.Vec2 { x: std.f32.NAN, y: 0.0 } }
+    let sp_layer1_tint_bad = Sprite2D { texture: t_ok, layer: 1, tint: render_api.Color.rgba(2.0, 0.0, 0.0, 1.0) }
+    let e_order2 = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_layer1_tint_bad, sp_layer0_pos_bad])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    expect_sprite_invalid(e_order2, "position")
+
+    // None of the failures began a frame or touched render_api validation counters.
+    let st0 = d.stats()
+    assert st0.frames_begun == 0
+    assert st0.frames_submitted == 0
+    assert st0.frames_presented == 0
+    assert st0.passes == 0
+    assert st0.draws == 0
+    assert st0.validation_errors == 0
+    assert d.frame_count() == 0
+
+    // The surface and renderer are still usable after the rejected calls.
+    let ok0 = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_ok])?
+    assert ok0 == SpriteFrameOutcome.Presented
+    assert d.stats().frames_begun == 1
+    assert d.stats().frames_presented == 1
+    assert d.frame_count() == 1
+    assert_draw(d, 0, 0, r, t_ok)
+
+    // Minimized surface: skipped without error, counts a skipped frame, encodes nothing.
+    s.notify_resized(mut d, 0, 0)?
+    let skip0 = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_ok])?
+    assert skip0 == SpriteFrameOutcome.Skipped
+    let st_skip = d.stats()
+    assert st_skip.frames_skipped == 1
+    assert st_skip.frames_begun == 1
+    assert st_skip.frames_presented == 1
+    assert st_skip.validation_errors == 0
+    assert d.frame_count() == 1
+
+    // Skip takes precedence over camera, sprite and texture validation while minimized.
+    let skip_cam = r.draw_frame(s, mut d, SpriteFrameParams { camera: Camera2D { ortho_height: 0.0 } }, [sp_dead])?
+    assert skip_cam == SpriteFrameOutcome.Skipped
+    assert d.stats().frames_skipped == 2
+    assert d.stats().validation_errors == 0
+    assert d.frame_count() == 1
+
+    // Restored surface resumes at the new pixel size (a single-axis zero also means minimized).
+    s.notify_resized(mut d, 640, 0)?
+    let skip_axis = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_ok])?
+    assert skip_axis == SpriteFrameOutcome.Skipped
+    assert d.stats().frames_skipped == 3
+
+    s.notify_resized(mut d, 400, 300)?
+    let ok1 = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_ok])?
+    assert ok1 == SpriteFrameOutcome.Presented
+    assert_single_pass(d, 1, 400, 300, Option.None, 1, 2, 1)
+    assert_view_proj_uniform(d, 1, Camera2D {}, 400, 300)?
+    let st_resumed = d.stats()
+    assert st_resumed.frames_begun == 2
+    assert st_resumed.frames_submitted == 2
+    assert st_resumed.frames_presented == 2
+    assert st_resumed.frames_skipped == 3
+    assert st_resumed.draws == 2
+    assert st_resumed.validation_errors == 0
+
+    // Destroyed renderer reuse fails INVALID_STATE before touching the device.
+    r.destroy(mut d)?
+    assert r.is_destroyed()
+    let e_reuse = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp_ok])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_reuse.code == core.ErrorCode.InvalidState
+    let e_double = try {
+        r.destroy(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_double.code == core.ErrorCode.InvalidState
+    let st_done = d.stats()
+    assert st_done.frames_begun == 2
+    assert st_done.frames_presented == 2
+    assert st_done.draws == 2
+    assert st_done.validation_errors == 0
+    assert st_done.buffers.live == 0
+    assert st_done.shaders.live == 0
+    assert st_done.pipelines.live == 0
+    assert st_done.samplers.live == 0
+    assert d.frame_count() == 2
+
+    d.destroy_texture(t_ok)?
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+}
+
+test "render.sprite failed encoding aborts the frame and leaves the device reusable" {
+    let d = render_api.NullRenderer.create_device(render_api.DeviceDesc {})
+    let s = render_api.NullRenderer.create_surface(mut d, 64, 64, render_api.SurfaceDesc {})?
+    let r = SpriteRenderer2D.create(mut d, SpriteRendererDesc { sampler: render_api.SamplerDesc {} })?
+    let t = make_sprite_texture(mut d, 2, 2)?
+    let sp = Sprite2D { texture: t }
+
+    // Simulate an externally destroyed renderer resource: the pipeline is gone, so
+    // bind_pipeline fails after the frame and pass have been opened.
+    d.destroy_pipeline(r.pipeline())?
+
+    let e = try {
+        let _o = r.draw_frame(s, mut d, SpriteFrameParams {}, [sp])?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e.code == core.ErrorCode.InvalidHandle
+    assert e.context.field is .Some("handle")
+
+    // The frame was aborted: begun and pass counted, nothing submitted/presented/recorded.
+    // validation_errors: rejected bind_pipeline + rejected abort submit with an open pass.
+    let st = d.stats()
+    assert st.frames_begun == 1
+    assert st.frames_submitted == 0
+    assert st.frames_presented == 0
+    assert st.passes == 1
+    assert st.draws == 0
+    assert st.indices == 0
+    assert st.uniform_pushes == 0
+    assert st.uniform_push_bytes == 0
+    assert st.texture_binds == 0
+    assert st.validation_errors == 2
+    assert d.frame_count() == 0
+
+    // The device is not stuck: a fresh renderer renders on the same surface and device.
+    let r2 = SpriteRenderer2D.create(mut d, SpriteRendererDesc { sampler: render_api.SamplerDesc {} })?
+    let o = r2.draw_frame(s, mut d, SpriteFrameParams {}, [sp])?
+    assert o == SpriteFrameOutcome.Presented
+    assert_single_pass(d, 0, 64, 64, Option.None, 1, 2, 1)
+    assert_draw(d, 0, 0, r2, t)
+    let st2 = d.stats()
+    assert st2.frames_begun == 2
+    assert st2.frames_submitted == 1
+    assert st2.frames_presented == 1
+    assert st2.draws == 1
+    assert st2.indices == 6
+    assert d.frame_count() == 1
+    r2.destroy(mut d)?
+
+    // Clean up the broken renderer's remaining resources manually, then confirm destroy
+    // still fails on the externally destroyed pipeline (and leaves destroyed == false).
+    d.destroy_shader(r.vertex_shader())?
+    d.destroy_shader(r.fragment_shader())?
+    d.destroy_sampler(r.sampler())?
+    d.destroy_buffer(r.vertex_buffer())?
+    d.destroy_buffer(r.index_buffer())?
+    let e_destroy = try {
+        r.destroy(mut d)?
+        core.Error.new(core.ErrorCode.NotFound, "unexpected success")
+    } catch { err => err }
+    assert e_destroy.code == core.ErrorCode.InvalidHandle
+    assert !r.is_destroyed()
+
+    d.destroy_texture(t)?
+    s.detach(mut d)?
+    let final = d.destroy()
+    assert final.leaked_resources == 0
+    assert final.validation_errors == 3
+    assert final.frames_presented == 1
+}
+

@@ -1,4 +1,979 @@
 namespace input
 
-/// Package placeholder; normalized input state and named action mapping are implemented here (BE-080..084).
-pub const PACKAGE_VERSION: str = "0.1.0"
+/// Default activation threshold for gamepad axis action bindings (50% deflection).
+pub const DEFAULT_AXIS_THRESHOLD: f32 = 0.5
+
+/// Direction of a gamepad axis binding relative to neutral (0).
+@derive(Copy, Eq, Hash, Show)
+pub enum AxisDirection {
+    Positive,
+    Negative,
+}
+
+/// One physical input source bound to a named action. `pad: None` on gamepad bindings
+/// means "any connected gamepad" (OR over pads); a specific `GamepadId` restricts the
+/// binding to that pad.
+@derive(Copy, Show)
+pub enum InputBinding {
+    Key { key: platform.KeyCode },
+    MouseButton { button: platform.MouseButton },
+    GamepadButton { pad: Option<platform.GamepadId>, button: platform.GamepadButton },
+    GamepadAxis {
+        pad: Option<platform.GamepadId>,
+        axis: platform.GamepadAxis,
+        direction: AxisDirection,
+        threshold: f32,
+    },
+}
+
+struct ActionDef {
+    name: str,
+    bindings: Vec<InputBinding>,
+}
+
+/// Named action configuration: maps action names to one or more physical bindings
+/// (OR semantics across bindings). Actions are case-sensitive non-empty strings created
+/// implicitly by adding a binding or explicitly with `add_action`. Configure bindings
+/// before passing the map to `Input.with_map`; the map is then treated as immutable data.
+pub struct ActionMap {
+    actions: Vec<ActionDef>,
+}
+
+fn invalid_argument(message: str, field: str) -> core.Error {
+    core.Error.invalid_argument(message).with_field(field)
+}
+
+fn duplicate_error(message: str, field: str) -> core.Error {
+    core.Error.new(core.ErrorCode.DuplicateId, message).with_field(field)
+}
+
+pub fn ActionMap.new() -> ActionMap {
+    let actions: Vec<ActionDef> = Vec.new()
+    ActionMap { actions }
+}
+
+fn find_action(map: ActionMap, action: str) -> Option<u64> {
+    let i = 0u64
+    while i < map.actions.len() {
+        if map.actions[i].name == action {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn ensure_action(mut map: ActionMap, action: str) -> u64 fails { core.Error } {
+    if action.is_empty() {
+        fail invalid_argument("action name must not be empty", "action")
+    }
+    match find_action(map, action) {
+        Option.Some(i) => i,
+        Option.None => {
+            let bindings: Vec<InputBinding> = Vec.new()
+            let idx = map.actions.len()
+            map.actions.push(ActionDef { name: action.clone(), bindings })
+            idx
+        },
+    }
+}
+
+fn binding_equal(a: InputBinding, b: InputBinding) -> bool {
+    match a {
+        InputBinding.Key { key } => match b {
+            InputBinding.Key { key: other } => key == other,
+            _ => false,
+        },
+        InputBinding.MouseButton { button } => match b {
+            InputBinding.MouseButton { button: other } => button == other,
+            _ => false,
+        },
+        InputBinding.GamepadButton { pad, button } => match b {
+            InputBinding.GamepadButton { pad: other_pad, button: other_button } => {
+                pad == other_pad && button == other_button
+            },
+            _ => false,
+        },
+        InputBinding.GamepadAxis { pad, axis, direction, threshold } => match b {
+            InputBinding.GamepadAxis {
+                pad: other_pad,
+                axis: other_axis,
+                direction: other_direction,
+                threshold: other_threshold,
+            } => {
+                pad == other_pad && axis == other_axis && direction == other_direction
+                    && threshold == other_threshold
+            },
+            _ => false,
+        },
+    }
+}
+
+fn add_binding(mut map: ActionMap, action: str, binding: InputBinding) -> () fails { core.Error } {
+    let idx = ensure_action(mut map, action)?
+    let bindings = map.actions[idx].bindings
+    let i = 0u64
+    while i < bindings.len() {
+        if binding_equal(bindings[i], binding) {
+            fail duplicate_error(
+                "action '${action}' already has this binding",
+                "binding",
+            ).with_suggestion("Remove the duplicate binding; multiple distinct bindings already combine with OR.")
+        }
+        i += 1
+    }
+    map.actions[idx].bindings.push(binding)
+    ()
+}
+
+/// Declares an action with no bindings yet. Fails for an empty name (`INVALID_ARGUMENT`)
+/// or an already-declared action (`DUPLICATE_ID`), both with field `"action"` context.
+pub fn ActionMap.add_action(mut map: ActionMap, action: str) -> () fails { core.Error } {
+    if action.is_empty() {
+        fail invalid_argument("action name must not be empty", "action")
+    }
+    if find_action(map, action) is .Some(_) {
+        fail duplicate_error("action '${action}' is already declared", "action")
+            .with_suggestion("Add bindings to the existing action instead of declaring it twice.")
+    }
+    let bindings: Vec<InputBinding> = Vec.new()
+    map.actions.push(ActionDef { name: action.clone(), bindings })
+    ()
+}
+
+pub fn ActionMap.has_action(map: ActionMap, action: str) -> bool {
+    match find_action(map, action) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+pub fn ActionMap.action_count(map: ActionMap) -> u64 {
+    map.actions.len()
+}
+
+/// Number of bindings for `action`, or 0 for an unknown action.
+pub fn ActionMap.binding_count(map: ActionMap, action: str) -> u64 {
+    match find_action(map, action) {
+        Option.Some(i) => map.actions[i].bindings.len(),
+        Option.None => 0,
+    }
+}
+
+/// Binds a keyboard key. `KeyCode.Unknown` and empty action names are rejected.
+pub fn ActionMap.add_key(
+    mut map: ActionMap,
+    action: str,
+    key: platform.KeyCode,
+) -> () fails { core.Error } {
+    if action.is_empty() {
+        fail invalid_argument("action name must not be empty", "action")
+    }
+    if key == platform.KeyCode.Unknown {
+        fail invalid_argument("cannot bind KeyCode.Unknown", "key")
+    }
+    add_binding(mut map, action, InputBinding.Key { key })?
+}
+
+/// Binds a mouse button. `MouseButton.Unknown` and empty action names are rejected.
+pub fn ActionMap.add_mouse_button(
+    mut map: ActionMap,
+    action: str,
+    button: platform.MouseButton,
+) -> () fails { core.Error } {
+    if action.is_empty() {
+        fail invalid_argument("action name must not be empty", "action")
+    }
+    if button == platform.MouseButton.Unknown {
+        fail invalid_argument("cannot bind MouseButton.Unknown", "button")
+    }
+    add_binding(mut map, action, InputBinding.MouseButton { button })?
+}
+
+/// Binds a gamepad button on any connected pad.
+pub fn ActionMap.add_gamepad_button(
+    mut map: ActionMap,
+    action: str,
+    button: platform.GamepadButton,
+) -> () fails { core.Error } {
+    add_binding(mut map, action, InputBinding.GamepadButton {
+        pad: Option.None,
+        button,
+    })?
+    ()
+}
+
+/// Binds a gamepad button on one specific pad.
+pub fn ActionMap.add_gamepad_button_for_pad(
+    mut map: ActionMap,
+    action: str,
+    pad: platform.GamepadId,
+    button: platform.GamepadButton,
+) -> () fails { core.Error } {
+    add_binding(mut map, action, InputBinding.GamepadButton {
+        pad: Option.Some(pad),
+        button,
+    })?
+    ()
+}
+
+/// Binds a gamepad axis direction on any connected pad with an explicit activation
+/// threshold. Threshold must be finite and in `(0, 1]` (`INVALID_ARGUMENT`, field
+/// `"threshold"`).
+pub fn ActionMap.add_gamepad_axis(
+    mut map: ActionMap,
+    action: str,
+    axis: platform.GamepadAxis,
+    direction: AxisDirection,
+    threshold: f32,
+) -> () fails { core.Error } {
+    if action.is_empty() {
+        fail invalid_argument("action name must not be empty", "action")
+    }
+    if !std.f32.is_finite(threshold) || threshold <= 0.0 || threshold > 1.0 {
+        fail invalid_argument(
+            "gamepad axis threshold must be finite and in (0, 1]",
+            "threshold",
+        ).with_suggestion("Use a threshold such as 0.5.")
+    }
+    add_binding(mut map, action, InputBinding.GamepadAxis {
+        pad: Option.None,
+        axis,
+        direction,
+        threshold,
+    })?
+    ()
+}
+
+/// Binds a gamepad axis direction on one specific pad with an explicit activation
+/// threshold. Threshold must be finite and in `(0, 1]`.
+pub fn ActionMap.add_gamepad_axis_for_pad(
+    mut map: ActionMap,
+    action: str,
+    pad: platform.GamepadId,
+    axis: platform.GamepadAxis,
+    direction: AxisDirection,
+    threshold: f32,
+) -> () fails { core.Error } {
+    if action.is_empty() {
+        fail invalid_argument("action name must not be empty", "action")
+    }
+    if !std.f32.is_finite(threshold) || threshold <= 0.0 || threshold > 1.0 {
+        fail invalid_argument(
+            "gamepad axis threshold must be finite and in (0, 1]",
+            "threshold",
+        ).with_suggestion("Use a threshold such as 0.5.")
+    }
+    add_binding(mut map, action, InputBinding.GamepadAxis {
+        pad: Option.Some(pad),
+        axis,
+        direction,
+        threshold,
+    })?
+    ()
+}
+
+struct GamepadEntry {
+    id: platform.GamepadId,
+    connected: bool,
+    down: Set<platform.GamepadButton>,
+    pending_pressed: Set<platform.GamepadButton>,
+    pending_released: Set<platform.GamepadButton>,
+    step_pressed: Set<platform.GamepadButton>,
+    step_released: Set<platform.GamepadButton>,
+    axes: Map<platform.GamepadAxis, f32>,
+}
+
+fn new_gamepad_entry(id: platform.GamepadId) -> GamepadEntry {
+    let down: Set<platform.GamepadButton> = Set.new()
+    let pending_pressed: Set<platform.GamepadButton> = Set.new()
+    let pending_released: Set<platform.GamepadButton> = Set.new()
+    let step_pressed: Set<platform.GamepadButton> = Set.new()
+    let step_released: Set<platform.GamepadButton> = Set.new()
+    let axes: Map<platform.GamepadAxis, f32> = Map.new()
+    GamepadEntry {
+        id,
+        connected: true,
+        down,
+        pending_pressed,
+        pending_released,
+        step_pressed,
+        step_released,
+        axes,
+    }
+}
+
+@derive(Copy)
+struct ActionState {
+    down: bool,
+    pending_pressed: bool,
+    pending_released: bool,
+    step_pressed: bool,
+    step_released: bool,
+}
+
+fn new_action_state() -> ActionState {
+    ActionState {
+        down: false,
+        pending_pressed: false,
+        pending_released: false,
+        step_pressed: false,
+        step_released: false,
+    }
+}
+
+fn snapshot_set<T: std.Eq + std.Hash + std.Copy + std.Clone>(s: Set<T>) -> Vec<T> {
+    s.items()
+}
+
+fn publish_edges<T: std.Eq + std.Hash + std.Copy + std.Clone>(
+    mut pending: Set<T>,
+    mut step: Set<T>,
+) {
+    step.clear()
+    let items = snapshot_set(pending)
+    let i = 0u64
+    while i < items.len() {
+        let value = items[i].clone()
+        let _ = step.insert(move value)
+        i += 1
+    }
+    pending.clear()
+}
+
+fn find_pad_index(pads: Vec<GamepadEntry>, pad: platform.GamepadId) -> Option<u64> {
+    let i = 0u64
+    while i < pads.len() {
+        if pads[i].id == pad {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Deterministic engine-facing input state fed by injected normalized `PlatformEvent`s.
+/// Owns keyboard/mouse/gamepad state, pending pressed/released edges and the current
+/// fixed-step edge snapshot, plus an optional named `ActionMap`.
+///
+/// Frame/fixed-step model:
+/// - Call `begin_frame` once per outer frame, then `apply_event` for that frame's events,
+///   then `end_frame`.
+/// - Call `begin_fixed_step` once per fixed simulation step. The first fixed step after a
+///   `begin_frame` consumes all pending pressed/released edges into the step snapshot and
+///   clears the pending flags. Later catch-up fixed steps in the same frame observe held
+///   state only (pressed=false, released=false).
+/// - Pending edges survive any number of frames with zero fixed steps; a press and release
+///   before the next fixed step latch both `pressed` and `released` for that step.
+/// - Input events apply only during the input apply phase; snapshot queries are stable
+///   until `begin_fixed_step` is called again.
+///
+/// Diagnostics: repeat key events never produce edges; duplicate press/release is ignored;
+/// key/mouse events are ignored while unfocused (default focused = true); focus loss
+/// releases held keyboard/mouse buttons and latches released edges; gamepad events for
+/// unknown/disconnected pads are ignored; disconnect releases held buttons/axes for that
+/// pad, and reconnect starts clean.
+pub struct Input {
+    keys_down: Set<platform.KeyCode>,
+    keys_pending_pressed: Set<platform.KeyCode>,
+    keys_pending_released: Set<platform.KeyCode>,
+    keys_step_pressed: Set<platform.KeyCode>,
+    keys_step_released: Set<platform.KeyCode>,
+    mouse_x: f32,
+    mouse_y: f32,
+    mouse_dx: f32,
+    mouse_dy: f32,
+    wheel_x: f32,
+    wheel_y: f32,
+    mouse_down: Set<platform.MouseButton>,
+    mouse_pending_pressed: Set<platform.MouseButton>,
+    mouse_pending_released: Set<platform.MouseButton>,
+    mouse_step_pressed: Set<platform.MouseButton>,
+    mouse_step_released: Set<platform.MouseButton>,
+    pads: Vec<GamepadEntry>,
+    map: ActionMap,
+    action_states: Vec<ActionState>,
+    fixed_step_consumed_this_frame: bool,
+    focused: bool,
+}
+
+/// Creates empty input state with no actions and default focus (focused = true).
+pub fn Input.new() -> Input {
+    let keys_down: Set<platform.KeyCode> = Set.new()
+    let keys_pending_pressed: Set<platform.KeyCode> = Set.new()
+    let keys_pending_released: Set<platform.KeyCode> = Set.new()
+    let keys_step_pressed: Set<platform.KeyCode> = Set.new()
+    let keys_step_released: Set<platform.KeyCode> = Set.new()
+    let mouse_down: Set<platform.MouseButton> = Set.new()
+    let mouse_pending_pressed: Set<platform.MouseButton> = Set.new()
+    let mouse_pending_released: Set<platform.MouseButton> = Set.new()
+    let mouse_step_pressed: Set<platform.MouseButton> = Set.new()
+    let mouse_step_released: Set<platform.MouseButton> = Set.new()
+    let pads: Vec<GamepadEntry> = Vec.new()
+    let map = ActionMap.new()
+    let action_states: Vec<ActionState> = Vec.new()
+    Input {
+        keys_down,
+        keys_pending_pressed,
+        keys_pending_released,
+        keys_step_pressed,
+        keys_step_released,
+        mouse_x: 0.0,
+        mouse_y: 0.0,
+        mouse_dx: 0.0,
+        mouse_dy: 0.0,
+        wheel_x: 0.0,
+        wheel_y: 0.0,
+        mouse_down,
+        mouse_pending_pressed,
+        mouse_pending_released,
+        mouse_step_pressed,
+        mouse_step_released,
+        pads,
+        map,
+        action_states,
+        fixed_step_consumed_this_frame: false,
+        focused: true,
+    }
+}
+
+/// Creates input state with `map` as its action configuration.
+pub fn Input.with_map(move map: ActionMap) -> Input {
+    let input = Input.new()
+    let states: Vec<ActionState> = Vec.new()
+    let i = 0u64
+    while i < map.actions.len() {
+        states.push(new_action_state())
+        i += 1
+    }
+    Input {
+        map: move map,
+        action_states: states,
+        ..input
+    }
+}
+
+pub fn Input.action_map(r: Input) -> view ActionMap {
+    r.map
+}
+
+pub fn Input.focused(r: Input) -> bool {
+    r.focused
+}
+
+fn recompute_actions(mut input: Input) {
+    let count = input.map.actions.len()
+    let i = 0u64
+    while i < count {
+        let now_down = evaluate_action(input, i)
+        let was_down = input.action_states[i].down
+        if !was_down && now_down {
+            input.action_states[i].pending_pressed = true
+        }
+        if was_down && !now_down {
+            input.action_states[i].pending_released = true
+        }
+        input.action_states[i].down = now_down
+        i += 1
+    }
+}
+
+fn axis_direction_active(value: f32, direction: AxisDirection, threshold: f32) -> bool {
+    match direction {
+        AxisDirection.Positive => value >= threshold,
+        AxisDirection.Negative => value <= -threshold,
+    }
+}
+
+fn any_pad_button_down(input: Input, button: platform.GamepadButton) -> bool {
+    let i = 0u64
+    while i < input.pads.len() {
+        if input.pads[i].connected && input.pads[i].down.contains(button) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn any_pad_axis_active(
+    input: Input,
+    axis: platform.GamepadAxis,
+    direction: AxisDirection,
+    threshold: f32,
+) -> bool {
+    let i = 0u64
+    while i < input.pads.len() {
+        if input.pads[i].connected {
+            let value = match input.pads[i].axes.lookup(axis) {
+                Option.Some(v) => v,
+                Option.None => 0.0,
+            }
+            if axis_direction_active(value, direction, threshold) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn binding_active(input: Input, binding: InputBinding) -> bool {
+    match binding {
+        InputBinding.Key { key } => input.key_down(key),
+        InputBinding.MouseButton { button } => input.mouse_button_down(button),
+        InputBinding.GamepadButton { pad, button } => match pad {
+            Option.Some(id) => input.gamepad_button_down(id, button),
+            Option.None => any_pad_button_down(input, button),
+        },
+        InputBinding.GamepadAxis { pad, axis, direction, threshold } => match pad {
+            Option.Some(id) => axis_direction_active(
+                input.gamepad_axis(id, axis),
+                direction,
+                threshold,
+            ),
+            Option.None => any_pad_axis_active(input, axis, direction, threshold),
+        },
+    }
+}
+
+fn evaluate_action(input: Input, action_index: u64) -> bool {
+    let bindings = input.map.actions[action_index].bindings
+    let i = 0u64
+    while i < bindings.len() {
+        if binding_active(input, bindings[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn clear_step_edges(mut input: Input) {
+    input.keys_step_pressed.clear()
+    input.keys_step_released.clear()
+    input.mouse_step_pressed.clear()
+    input.mouse_step_released.clear()
+    let pi = 0u64
+    while pi < input.pads.len() {
+        input.pads[pi].step_pressed.clear()
+        input.pads[pi].step_released.clear()
+        pi += 1
+    }
+    let ai = 0u64
+    while ai < input.action_states.len() {
+        input.action_states[ai].step_pressed = false
+        input.action_states[ai].step_released = false
+        ai += 1
+    }
+}
+
+/// Starts an outer frame's input apply phase: resets per-frame mouse motion/wheel deltas
+/// and the first-fixed-step flag. Pending edges and held state are preserved across frames
+/// with zero fixed steps.
+pub fn Input.begin_frame(mut input: Input) {
+    input.mouse_dx = 0.0
+    input.mouse_dy = 0.0
+    input.wheel_x = 0.0
+    input.wheel_y = 0.0
+    input.fixed_step_consumed_this_frame = false
+    clear_step_edges(mut input)
+}
+
+/// Ends the input apply phase. Pending pressed/released edges remain latched until the
+/// next `begin_fixed_step` consumes them.
+pub fn Input.end_frame(input: Input) {
+    ()
+}
+
+priv fn apply_key(mut input: Input, key: platform.KeyCode, pressed: bool, repeat: bool) {
+    if key == platform.KeyCode.Unknown {
+        return
+    }
+    if pressed && repeat {
+        // Auto-repeat never creates or re-triggers a pressed edge.
+        return
+    }
+    if pressed {
+        if !input.keys_down.contains(key) {
+            let _ = input.keys_down.insert(key)
+            let _ = input.keys_pending_pressed.insert(key)
+        }
+    } else {
+        if input.keys_down.contains(key) {
+            let _ = input.keys_down.remove(key)
+            let _ = input.keys_pending_released.insert(key)
+        }
+    }
+}
+
+fn apply_mouse_button(
+    mut input: Input,
+    button: platform.MouseButton,
+    pressed: bool,
+    x: f32,
+    y: f32,
+) {
+    if std.f32.is_finite(x) && std.f32.is_finite(y) {
+        input.mouse_x = x
+        input.mouse_y = y
+    }
+    if button == platform.MouseButton.Unknown {
+        return
+    }
+    if pressed {
+        if !input.mouse_down.contains(button) {
+            let _ = input.mouse_down.insert(button)
+            let _ = input.mouse_pending_pressed.insert(button)
+        }
+    } else {
+        if input.mouse_down.contains(button) {
+            let _ = input.mouse_down.remove(button)
+            let _ = input.mouse_pending_released.insert(button)
+        }
+    }
+}
+
+fn clamp_axis_value(axis: platform.GamepadAxis, value: f32) -> f32 {
+    match axis {
+        platform.GamepadAxis.LeftTrigger => std.f32.clamp(value, 0.0, 1.0),
+        platform.GamepadAxis.RightTrigger => std.f32.clamp(value, 0.0, 1.0),
+        _ => std.f32.clamp(value, -1.0, 1.0),
+    }
+}
+
+fn apply_gamepad_connected(mut input: Input, pad: platform.GamepadId) {
+    match find_pad_index(input.pads, pad) {
+        Option.Some(idx) => {
+            if input.pads[idx].connected {
+                // Duplicate connect for an already-connected pad is ignored.
+                return
+            }
+            // Reconnect starts clean: clear all button/axis state and edges for this pad.
+            input.pads[idx].connected = true
+            input.pads[idx].down.clear()
+            input.pads[idx].pending_pressed.clear()
+            input.pads[idx].pending_released.clear()
+            input.pads[idx].step_pressed.clear()
+            input.pads[idx].step_released.clear()
+            input.pads[idx].axes.clear()
+        },
+        Option.None => {
+            input.pads.push(new_gamepad_entry(pad))
+        },
+    }
+}
+
+fn apply_gamepad_disconnected(mut input: Input, pad: platform.GamepadId) {
+    match find_pad_index(input.pads, pad) {
+        Option.Some(idx) => {
+            if !input.pads[idx].connected {
+                return
+            }
+            // Release every held button with a released edge; pending presses stay latched.
+            let held = snapshot_set(input.pads[idx].down)
+            let i = 0u64
+            while i < held.len() {
+                input.pads[idx].pending_released.insert(held[i])
+                i += 1
+            }
+            input.pads[idx].down.clear()
+            input.pads[idx].axes.clear()
+            input.pads[idx].connected = false
+        },
+        Option.None => (),
+    }
+}
+
+fn apply_gamepad_button(
+    mut input: Input,
+    pad: platform.GamepadId,
+    button: platform.GamepadButton,
+    pressed: bool,
+) {
+    match find_pad_index(input.pads, pad) {
+        Option.Some(idx) => {
+            if !input.pads[idx].connected {
+                return
+            }
+            if pressed {
+                if !input.pads[idx].down.contains(button) {
+                    let _ = input.pads[idx].down.insert(button)
+                    let _ = input.pads[idx].pending_pressed.insert(button)
+                }
+            } else {
+                if input.pads[idx].down.contains(button) {
+                    let _ = input.pads[idx].down.remove(button)
+                    let _ = input.pads[idx].pending_released.insert(button)
+                }
+            }
+        },
+        Option.None => (),
+    }
+}
+
+fn apply_gamepad_axis(
+    mut input: Input,
+    pad: platform.GamepadId,
+    axis: platform.GamepadAxis,
+    value: f32,
+) {
+    if !std.f32.is_finite(value) {
+        return
+    }
+    match find_pad_index(input.pads, pad) {
+        Option.Some(idx) => {
+            if !input.pads[idx].connected {
+                return
+            }
+            input.pads[idx].axes.insert(axis, clamp_axis_value(axis, value))
+        },
+        Option.None => (),
+    }
+}
+
+/// Applies one normalized platform event. Unsupported/no-op events (quit, close, resize)
+/// are ignored. Key/mouse events are ignored while unfocused; gamepad events are applied
+/// regardless of focus. Non-finite mouse/axis payloads are ignored and axis values are
+/// clamped to the documented stick/trigger ranges.
+pub fn Input.apply_event(mut input: Input, event: platform.PlatformEvent) {
+    match event {
+        platform.PlatformEvent.WindowFocusChanged { focused, .. } => {
+            let was_focused = input.focused
+            input.focused = focused
+            if !focused && was_focused {
+                release_keyboard_mouse(mut input)
+                recompute_actions(mut input)
+            }
+        },
+        platform.PlatformEvent.KeyChanged { key, pressed, repeat } => {
+            if input.focused {
+                apply_key(mut input, key, pressed, repeat)
+                recompute_actions(mut input)
+            }
+        },
+        platform.PlatformEvent.MouseMoved { x, y, dx, dy } => {
+            if input.focused {
+                if std.f32.is_finite(x) && std.f32.is_finite(y) {
+                    input.mouse_x = x
+                    input.mouse_y = y
+                }
+                if std.f32.is_finite(dx) && std.f32.is_finite(dy) {
+                    input.mouse_dx += dx
+                    input.mouse_dy += dy
+                }
+            }
+        },
+        platform.PlatformEvent.MouseButtonChanged { button, pressed, x, y } => {
+            if input.focused {
+                apply_mouse_button(mut input, button, pressed, x, y)
+                recompute_actions(mut input)
+            }
+        },
+        platform.PlatformEvent.MouseWheel { delta_x, delta_y } => {
+            if input.focused {
+                if std.f32.is_finite(delta_x) && std.f32.is_finite(delta_y) {
+                    input.wheel_x += delta_x
+                    input.wheel_y += delta_y
+                }
+            }
+        },
+        platform.PlatformEvent.GamepadConnected { pad } => {
+            apply_gamepad_connected(mut input, pad)
+            recompute_actions(mut input)
+        },
+        platform.PlatformEvent.GamepadDisconnected { pad } => {
+            apply_gamepad_disconnected(mut input, pad)
+            recompute_actions(mut input)
+        },
+        platform.PlatformEvent.GamepadButtonChanged { pad, button, pressed } => {
+            apply_gamepad_button(mut input, pad, button, pressed)
+            recompute_actions(mut input)
+        },
+        platform.PlatformEvent.GamepadAxisMoved { pad, axis, value } => {
+            apply_gamepad_axis(mut input, pad, axis, value)
+            recompute_actions(mut input)
+        },
+        _ => (),
+    }
+}
+
+fn release_keyboard_mouse(mut input: Input) {
+    let held_keys = snapshot_set(input.keys_down)
+    let ki = 0u64
+    while ki < held_keys.len() {
+        input.keys_pending_released.insert(held_keys[ki])
+        ki += 1
+    }
+    input.keys_down.clear()
+
+    let held_buttons = snapshot_set(input.mouse_down)
+    let bi = 0u64
+    while bi < held_buttons.len() {
+        input.mouse_pending_released.insert(held_buttons[bi])
+        bi += 1
+    }
+    input.mouse_down.clear()
+    input.mouse_dx = 0.0
+    input.mouse_dy = 0.0
+    input.wheel_x = 0.0
+    input.wheel_y = 0.0
+}
+
+/// Consumes pending pressed/released edges on the first fixed step since `begin_frame`
+/// into the current step snapshot, then clears pending flags. Subsequent catch-up fixed
+/// steps in the same frame clear the step snapshot and expose held state only. Held state
+/// is never cleared here.
+pub fn Input.begin_fixed_step(mut input: Input) {
+    if !input.fixed_step_consumed_this_frame {
+        publish_edges(mut input.keys_pending_pressed, mut input.keys_step_pressed)
+        publish_edges(mut input.keys_pending_released, mut input.keys_step_released)
+        publish_edges(mut input.mouse_pending_pressed, mut input.mouse_step_pressed)
+        publish_edges(mut input.mouse_pending_released, mut input.mouse_step_released)
+
+        let pi = 0u64
+        while pi < input.pads.len() {
+            publish_edges(mut input.pads[pi].pending_pressed, mut input.pads[pi].step_pressed)
+            publish_edges(mut input.pads[pi].pending_released, mut input.pads[pi].step_released)
+            pi += 1
+        }
+
+        let ai = 0u64
+        while ai < input.action_states.len() {
+            input.action_states[ai].step_pressed = input.action_states[ai].pending_pressed
+            input.action_states[ai].step_released = input.action_states[ai].pending_released
+            input.action_states[ai].pending_pressed = false
+            input.action_states[ai].pending_released = false
+            ai += 1
+        }
+        input.fixed_step_consumed_this_frame = true
+    } else {
+        clear_step_edges(mut input)
+    }
+}
+
+// ---- Low-level queries (current fixed-step snapshot) ----
+
+pub fn Input.key_down(r: Input, key: platform.KeyCode) -> bool {
+    r.keys_down.contains(key)
+}
+
+pub fn Input.key_pressed(r: Input, key: platform.KeyCode) -> bool {
+    r.keys_step_pressed.contains(key)
+}
+
+pub fn Input.key_released(r: Input, key: platform.KeyCode) -> bool {
+    r.keys_step_released.contains(key)
+}
+
+pub fn Input.mouse_button_down(r: Input, button: platform.MouseButton) -> bool {
+    r.mouse_down.contains(button)
+}
+
+pub fn Input.mouse_button_pressed(r: Input, button: platform.MouseButton) -> bool {
+    r.mouse_step_pressed.contains(button)
+}
+
+pub fn Input.mouse_button_released(r: Input, button: platform.MouseButton) -> bool {
+    r.mouse_step_released.contains(button)
+}
+
+/// Current window-relative mouse position in logical pixels (origin top-left, +X right,
+/// +Y down). Starts at (0, 0).
+pub fn Input.mouse_position(r: Input) -> (f32, f32) {
+    (r.mouse_x, r.mouse_y)
+}
+
+/// Accumulated relative mouse motion since `begin_frame` (`dx`, `dy`).
+pub fn Input.mouse_delta(r: Input) -> (f32, f32) {
+    (r.mouse_dx, r.mouse_dy)
+}
+
+/// Accumulated mouse wheel steps since `begin_frame` (`delta_x`, `delta_y`; positive y is
+/// wheel up/away from user).
+pub fn Input.wheel_delta(r: Input) -> (f32, f32) {
+    (r.wheel_x, r.wheel_y)
+}
+
+pub fn Input.gamepad_connected(r: Input, pad: platform.GamepadId) -> bool {
+    match find_pad_index(r.pads, pad) {
+        Option.Some(idx) => r.pads[idx].connected,
+        Option.None => false,
+    }
+}
+
+pub fn Input.gamepad_button_down(
+    r: Input,
+    pad: platform.GamepadId,
+    button: platform.GamepadButton,
+) -> bool {
+    match find_pad_index(r.pads, pad) {
+        Option.Some(idx) => r.pads[idx].connected && r.pads[idx].down.contains(button),
+        Option.None => false,
+    }
+}
+
+pub fn Input.gamepad_button_pressed(
+    r: Input,
+    pad: platform.GamepadId,
+    button: platform.GamepadButton,
+) -> bool {
+    match find_pad_index(r.pads, pad) {
+        Option.Some(idx) => r.pads[idx].step_pressed.contains(button),
+        Option.None => false,
+    }
+}
+
+pub fn Input.gamepad_button_released(
+    r: Input,
+    pad: platform.GamepadId,
+    button: platform.GamepadButton,
+) -> bool {
+    match find_pad_index(r.pads, pad) {
+        Option.Some(idx) => r.pads[idx].step_released.contains(button),
+        Option.None => false,
+    }
+}
+
+/// Clamped axis value for a connected pad; 0.0 for a disconnected or unknown pad/axis.
+pub fn Input.gamepad_axis(
+    r: Input,
+    pad: platform.GamepadId,
+    axis: platform.GamepadAxis,
+) -> f32 {
+    match find_pad_index(r.pads, pad) {
+        Option.Some(idx) => {
+            if !r.pads[idx].connected {
+                return 0.0
+            }
+            match r.pads[idx].axes.lookup(axis) {
+                Option.Some(value) => value,
+                Option.None => 0.0,
+            }
+        },
+        Option.None => 0.0,
+    }
+}
+
+// ---- Named action queries (unknown actions return false) ----
+
+pub fn Input.action_down(r: Input, action: str) -> bool {
+    match find_action(r.map, action) {
+        Option.Some(idx) => r.action_states[idx].down,
+        Option.None => false,
+    }
+}
+
+pub fn Input.action_pressed(r: Input, action: str) -> bool {
+    match find_action(r.map, action) {
+        Option.Some(idx) => r.action_states[idx].step_pressed,
+        Option.None => false,
+    }
+}
+
+pub fn Input.action_released(r: Input, action: str) -> bool {
+    match find_action(r.map, action) {
+        Option.Some(idx) => r.action_states[idx].step_released,
+        Option.None => false,
+    }
+}

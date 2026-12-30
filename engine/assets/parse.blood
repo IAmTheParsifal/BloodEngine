@@ -1,0 +1,355 @@
+namespace assets
+
+struct Site {
+    file: str,
+    asset: str,
+}
+
+fn site_asset(file: str, asset: str) -> Site {
+    Site { file: file.clone(), asset: asset.clone() }
+}
+
+fn asset_error(code: core.ErrorCode, message: str, field: str, site: Site) -> core.Error {
+    core.Error {
+        code,
+        message: message.clone(),
+        context: core.ErrorContext {
+            file: if site.file.len() > 0 { Option.Some(site.file.clone()) } else { Option.None },
+            field: if field.len() > 0 { Option.Some(field.clone()) } else { Option.None },
+            entity: Option.None,
+            component: Option.None,
+            asset: if site.asset.len() > 0 { Option.Some(site.asset.clone()) } else { Option.None },
+        },
+        suggestion: Option.None,
+    }
+}
+
+fn malformed_json_error(bad: std.json.Bad, file: str) -> core.Error {
+    let message = std.text.concat("malformed JSON: ", bad.format())
+    let base = asset_error(core.ErrorCode.MalformedJson, message, "", site_asset(file, ""))
+    if bad.field is .Some(f) {
+        return base.with_field(f)
+    }
+    base
+}
+
+fn require_field(
+    node: std.json.DocNode,
+    key: str,
+    base_path: str,
+    site: Site,
+) -> std.json.DocNode fails { core.Error } {
+    if node.get(key) is .Some(child) {
+        return child
+    }
+    let path = if base_path.len() == 0 {
+        key.clone()
+    } else {
+        "${base_path}.${key}"
+    }
+    let message = "missing required field '${path}'"
+    fail asset_error(core.ErrorCode.MissingField, message, path, site)
+}
+
+fn note_unknown(
+    code: core.ErrorCode,
+    message: str,
+    field: str,
+    site: Site,
+    strict: bool,
+    mut warnings: Vec<core.Error>,
+) -> () fails { core.Error } {
+    let err = asset_error(code, message, field, site)
+    if strict {
+        fail err
+    }
+    warnings.push(move err)
+}
+
+fn is_allowed(key: str, allowed: [str]) -> bool {
+    for item in allowed {
+        if key == item {
+            return true
+        }
+    }
+    false
+}
+
+fn check_unknown_fields(
+    node: std.json.DocNode,
+    allowed: [str],
+    base_path: str,
+    site: Site,
+    strict: bool,
+    mut warnings: Vec<core.Error>,
+) -> () fails { core.Error } {
+    let fields = node.fields()
+    while true {
+        let next = fields.next(node)
+        if next is .Some(f) {
+            let key = f.key_str()
+            if !is_allowed(key, allowed) {
+                let path = if base_path.len() == 0 {
+                    key.clone()
+                } else {
+                    "${base_path}.${key}"
+                }
+                let message = "unknown field '${path}'"
+                note_unknown(core.ErrorCode.UnknownField, message, path, site, strict, mut warnings)?
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn source_extension_allowed(asset_type: AssetType, source: str) -> bool {
+    let lower = std.text.ascii_lower_str(source)
+    match asset_type {
+        AssetType.Image => lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg"),
+        AssetType.Audio => lower.ends_with(".wav") || lower.ends_with(".ogg"),
+        AssetType.Model => lower.ends_with(".gltf") || lower.ends_with(".glb"),
+        AssetType.Material => lower.ends_with(".json"),
+        AssetType.Font => lower.ends_with(".ttf") || lower.ends_with(".otf"),
+    }
+}
+
+fn validate_asset_id(id: str, path: str, site: Site) -> () fails { core.Error } {
+    if id.len() == 0 {
+        fail asset_error(
+            core.ErrorCode.MalformedField,
+            "field '${path}' must be a non-empty asset id",
+            path,
+            site,
+        )
+    }
+    if id.len() > MAX_ASSET_ID_LEN {
+        fail asset_error(
+            core.ErrorCode.MalformedField,
+            "field '${path}' must be at most ${MAX_ASSET_ID_LEN} bytes",
+            path,
+            site,
+        )
+    }
+    let i = 0u64
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if !ok {
+            fail asset_error(
+                core.ErrorCode.MalformedField,
+                "field '${path}' may only contain ASCII letters, digits, '_' and '-'",
+                path,
+                site,
+            )
+        }
+        i += 1
+    }
+}
+
+fn validate_source(source: str, asset_type: AssetType, path: str, site: Site) -> () fails { core.Error } {
+    if source.len() == 0 {
+        fail asset_error(
+            core.ErrorCode.MalformedField,
+            "field '${path}' must be a non-empty relative path",
+            path,
+            site,
+        )
+    }
+    if source.len() > MAX_SOURCE_PATH_LEN {
+        fail asset_error(
+            core.ErrorCode.MalformedField,
+            "field '${path}' must be at most ${MAX_SOURCE_PATH_LEN} bytes",
+            path,
+            site,
+        )
+    }
+    if source.contains("\\") {
+        fail asset_error(
+            core.ErrorCode.MalformedField,
+            "field '${path}' must use '/' separators (backslash is not allowed)",
+            path,
+            site,
+        )
+    }
+    if source.contains(":") {
+        fail asset_error(
+            core.ErrorCode.MalformedField,
+            "field '${path}' must be a relative path (drive letters and URI schemes are not allowed)",
+            path,
+            site,
+        )
+    }
+    if source.starts_with("/") {
+        fail asset_error(
+            core.ErrorCode.MalformedField,
+            "field '${path}' must be a relative path (leading '/' is not allowed)",
+            path,
+            site,
+        )
+    }
+    let segments = source.split("/")
+    let i = 0u64
+    while i < segments.len() {
+        if segments[i].len() == 0 || segments[i] == "." || segments[i] == ".." {
+            fail asset_error(
+                core.ErrorCode.MalformedField,
+                "field '${path}' must not contain empty, '.' or '..' path segments",
+                path,
+                site,
+            )
+        }
+        i += 1
+    }
+    if !source_extension_allowed(asset_type, source) {
+        let message = "field '${path}' must end with an extension for type '${asset_type.as_str()}' (${asset_type.extensions()})"
+        fail asset_error(core.ErrorCode.MalformedField, message, path, site)
+    }
+}
+
+fn parse_asset_type(type_text: str, path: str, site: Site) -> AssetType fails { core.Error } {
+    if AssetType.parse(type_text) is .Some(t) {
+        return t
+    }
+    let message = "field '${path}' has unknown asset type '${type_text}' (expected image, audio, model, material, or font)"
+    fail asset_error(core.ErrorCode.MalformedField, message, path, site)
+}
+
+fn parse_asset(
+    node: std.json.DocNode,
+    index: u64,
+    site: Site,
+    strict: bool,
+    mut warnings: Vec<core.Error>,
+    mut seen: Map<str, u64>,
+) -> AssetEntry fails { core.Error } {
+    let base = "assets[${index}]"
+    if !node.is_object() {
+        let message = "asset at '${base}' must be a JSON object"
+        fail asset_error(core.ErrorCode.MalformedField, message, base, site)
+    }
+
+    let id_node = require_field(node, "id", base, site)?
+    let id_path = "${base}.id"
+    if !id_node.is_str() {
+        let message = "field '${id_path}' must be a string"
+        fail asset_error(core.ErrorCode.MalformedField, message, id_path, site)
+    }
+    let id = id_node.as_str() ?? ""
+    let id_site = if id.len() > 0 { site_asset(site.file, id) } else { site_asset(site.file, "") }
+    validate_asset_id(id, id_path, id_site)?
+    if seen.contains(id) {
+        let message = "duplicate asset id '${id}'"
+        fail asset_error(core.ErrorCode.DuplicateId, message, id_path, id_site)
+    }
+    seen.insert(move id.clone(), move index)
+
+    check_unknown_fields(node, ["id", "type", "source"], base, id_site, strict, mut warnings)?
+
+    let type_node = require_field(node, "type", base, id_site)?
+    let type_path = "${base}.type"
+    if !type_node.is_str() {
+        let message = "field '${type_path}' must be a string"
+        fail asset_error(core.ErrorCode.MalformedField, message, type_path, id_site)
+    }
+    let type_text = type_node.as_str() ?? ""
+    let asset_type = parse_asset_type(type_text, type_path, id_site)?
+
+    let source_node = require_field(node, "source", base, id_site)?
+    let source_path = "${base}.source"
+    if !source_node.is_str() {
+        let message = "field '${source_path}' must be a string"
+        fail asset_error(core.ErrorCode.MalformedField, message, source_path, id_site)
+    }
+    let source = source_node.as_str() ?? ""
+    validate_source(source, asset_type, source_path, id_site)?
+
+    AssetEntry { id, asset_type, source }
+}
+
+fn validate_manifest(manifest: AssetManifest) -> () fails { core.Error } {
+    let seen: Map<str, u64> = Map.new()
+    let i = 0u64
+    while i < manifest.assets.len() {
+        let base = "assets[${i}]"
+        let id = manifest.assets[i].id
+        let id_site = if id.len() > 0 { site_asset("", id) } else { site_asset("", "") }
+        let id_path = "${base}.id"
+        validate_asset_id(id, id_path, id_site)?
+        if seen.contains(id) {
+            let message = "duplicate asset id '${id}'"
+            fail asset_error(core.ErrorCode.DuplicateId, message, id_path, id_site)
+        }
+        seen.insert(move id.clone(), move i)
+        let source_path = "${base}.source"
+        validate_source(manifest.assets[i].source, manifest.assets[i].asset_type, source_path, id_site)?
+        i += 1
+    }
+}
+
+/// Parses and validates an asset manifest v1 JSON document. Unknown root and asset fields
+/// are ignored with warnings in the returned [[ParseOutcome]]. Errors carry the `file`
+/// argument plus field/asset context when known. Caller state is never touched.
+pub fn parse_manifest_with(text: str, file: str, options: ParseOptions) -> ParseOutcome fails { core.Error } {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch { bad => fail malformed_json_error(bad, file) }
+    let root = doc.root()
+    let rsite = site_asset(file, "")
+    if !root.is_object() {
+        let message = "asset manifest root must be a JSON object"
+        fail asset_error(core.ErrorCode.MalformedField, message, "", rsite)
+    }
+
+    let warnings: Vec<core.Error> = Vec.new()
+    check_unknown_fields(root, ["version", "assets"], "", rsite, options.strict, mut warnings)?
+
+    let version_node = require_field(root, "version", "", rsite)?
+    if !version_node.is_number() {
+        let message = "field 'version' must be an integer"
+        fail asset_error(core.ErrorCode.MalformedField, message, "version", rsite)
+    }
+    if version_node.as_u64() is .None {
+        let message = "field 'version' must be an integer"
+        fail asset_error(core.ErrorCode.MalformedField, message, "version", rsite)
+    }
+    let version = version_node.as_u64() ?? 0
+    if version != FORMAT_VERSION {
+        let message = "unsupported asset manifest version ${version} (supported: ${FORMAT_VERSION})"
+        fail asset_error(core.ErrorCode.UnsupportedVersion, message, "version", rsite)
+    }
+
+    let assets_node = require_field(root, "assets", "", rsite)?
+    if !assets_node.is_array() {
+        let message = "field 'assets' must be an array"
+        fail asset_error(core.ErrorCode.MalformedField, message, "assets", rsite)
+    }
+
+    let assets: Vec<AssetEntry> = Vec.new()
+    let seen: Map<str, u64> = Map.new()
+    let elems = assets_node.elems()
+    let index = 0u64
+    while true {
+        let next = elems.next(assets_node)
+        if next is .Some(item) {
+            let entry = parse_asset(item, index, rsite, options.strict, mut warnings, mut seen)?
+            assets.push(move entry)
+            index += 1
+        } else {
+            break
+        }
+    }
+    ParseOutcome { manifest: AssetManifest { assets }, warnings }
+}
+
+/// Parses a manifest leniently: unknown fields are ignored and warnings discarded.
+pub fn parse_manifest(text: str, file: str) -> AssetManifest fails { core.Error } {
+    let outcome = parse_manifest_with(text, file, ParseOptions {})?
+    outcome.manifest
+}
+
+/// Parses a manifest in strict mode: unknown root/asset fields are rejected.
+pub fn parse_manifest_strict(text: str, file: str) -> AssetManifest fails { core.Error } {
+    let outcome = parse_manifest_with(text, file, ParseOptions { strict: true })?
+    outcome.manifest
+}

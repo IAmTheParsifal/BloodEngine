@@ -1,0 +1,49 @@
+namespace assets
+
+/// Serializes a manifest to deterministic compact JSON.
+///
+/// Output rules: root fields `version`, `assets`; assets ordered by ascending `id`
+/// (byte-wise `std.text.cmp`), independent of their order in `manifest.assets`; per asset
+/// fields `id`, `type`, `source`. Compact JSON with no trailing newline.
+pub fn serialize_manifest(manifest: AssetManifest) -> str {
+    let n = manifest.assets.len()
+    let order: Vec<u64> = Vec.new()
+    for i in 0..n {
+        order.push(i)
+    }
+    // Selection sort keeps ordering explicit and independent of sort closures.
+    let k = 0u64
+    while k < n {
+        let min = k
+        let j = k + 1
+        while j < n {
+            if std.text.cmp(manifest.assets[order[j]].id, manifest.assets[order[min]].id) == std.Ordering.Less {
+                min = j
+            }
+            j += 1
+        }
+        if min != k {
+            let tmp = order[k]
+            order[k] = order[min]
+            order[min] = tmp
+        }
+        k += 1
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", FORMAT_VERSION)
+    w.key("assets")
+    w.begin_array()
+    for pos in 0..n {
+        let entry = manifest.assets[order[pos]]
+        w.begin_object()
+        w.field_str("id", entry.id)
+        w.field_str("type", entry.asset_type.as_str())
+        w.field_str("source", entry.source)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

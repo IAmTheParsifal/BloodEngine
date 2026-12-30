@@ -1,0 +1,255 @@
+namespace platform
+
+/// Backend operations that can be scripted to fail in [[TestPlatformBackend]].
+@derive(Copy, Eq, Hash, Show)
+pub enum BackendOp {
+    Init,
+    Shutdown,
+    CreateWindow,
+    DestroyWindow,
+    WindowMetrics,
+    PumpEvents,
+}
+
+fn op_index(op: BackendOp) -> u64 {
+    match op {
+        BackendOp.Init => 0,
+        BackendOp.Shutdown => 1,
+        BackendOp.CreateWindow => 2,
+        BackendOp.DestroyWindow => 3,
+        BackendOp.WindowMetrics => 4,
+        BackendOp.PumpEvents => 5,
+    }
+}
+
+@derive(Eq, Show)
+struct FailureRule {
+    op: BackendOp
+    call_index: u64
+    code: core.ErrorCode
+    message: str
+}
+
+/// Deterministic in-memory platform backend for tests. This is a TEST DOUBLE, not a real
+/// backend: it performs no SDL/OS/FFI calls and never creates windows, displays, gamepads
+/// or audio devices. The real SDL3 backend remains BE-004/BE-005 (blocked).
+///
+/// Scripting model (configure on the value before passing it to `Platform.new(move backend)`):
+/// - Native handles: `backend_create_window` assigns `next_native_raw` (default 1) and
+///   increments it by 1 per successful create. Use `set_next_native_raw` to change the next
+///   value. Failed creates do not consume a value.
+/// - Events: `queue_event(native_raw, event)` appends to that window's FIFO queue;
+///   `backend_pump_events` returns and drains the queue for that native handle. Draining one
+///   window does not affect other windows' queues.
+/// - Metrics: `set_metrics(native_raw, metrics)` sets the current snapshot (returned by
+///   `backend_window_metrics` until a queued change takes effect); `push_metrics(native_raw,
+///   metrics)` queues a metrics change that becomes current after the next call returns the
+///   current snapshot. So set(initial) + push(minimized) + push(restored) yields call results
+///   initial, minimized, restored, restored, ... Default snapshot when unset: 1x1 logical
+///   and 1x1 pixel.
+/// - Failure injection: `fail_at(op, call_index, code, message)` makes the call_index-th
+///   (0-based) attempted call of `op` fail with `core.Error.new(code, message)`. Every
+///   attempted call (including failing ones) is counted and logged.
+/// - Call log: `calls` records one summary string per attempted backend call in order:
+///   "init", "shutdown", "create_window:<width>x<height>", "destroy_window:<raw>",
+///   "window_metrics:<raw>", "pump_events:<raw>".
+pub struct TestPlatformBackend {
+    pub calls: Vec<str>,
+    next_native_raw: u64,
+    events: Map<u64, Vec<PlatformEvent>>,
+    metrics: Map<u64, WindowMetrics>,
+    pending_metrics: Map<u64, Vec<WindowMetrics>>,
+    failures: Vec<FailureRule>,
+    attempts: Vec<u64>,
+}
+
+pub fn TestPlatformBackend.new() -> TestPlatformBackend {
+    let calls: Vec<str> = Vec.new()
+    let events: Map<u64, Vec<PlatformEvent>> = Map.new()
+    let metrics: Map<u64, WindowMetrics> = Map.new()
+    let pending_metrics: Map<u64, Vec<WindowMetrics>> = Map.new()
+    let failures: Vec<FailureRule> = Vec.new()
+    let attempts: Vec<u64> = Vec.new()
+    for _ in 0..6 {
+        attempts.push(0)
+    }
+    TestPlatformBackend {
+        calls,
+        next_native_raw: 1,
+        events,
+        metrics,
+        pending_metrics,
+        failures,
+        attempts,
+    }
+}
+
+/// Sets the raw value of the next native window handle created by the backend.
+pub fn TestPlatformBackend.set_next_native_raw(mut b: TestPlatformBackend, raw: u64) {
+    b.next_native_raw = raw
+}
+
+/// Appends an event to the FIFO queue for native window `native_raw`.
+pub fn TestPlatformBackend.queue_event(
+    mut b: TestPlatformBackend,
+    native_raw: u64,
+    event: PlatformEvent,
+) {
+    let queued = b.events.get_cloned(native_raw) ?? Vec.new()
+    queued.push(event)
+    b.events.insert(native_raw, move queued)
+}
+
+/// Sets the current metrics snapshot for native window `native_raw`.
+pub fn TestPlatformBackend.set_metrics(
+    mut b: TestPlatformBackend,
+    native_raw: u64,
+    metrics: WindowMetrics,
+) {
+    b.metrics.insert(native_raw, metrics)
+}
+
+/// Queues a one-shot next metrics snapshot (simulates resize/minimize/restore).
+pub fn TestPlatformBackend.push_metrics(
+    mut b: TestPlatformBackend,
+    native_raw: u64,
+    metrics: WindowMetrics,
+) {
+    let pending = b.pending_metrics.get_cloned(native_raw) ?? Vec.new()
+    pending.push(metrics)
+    b.pending_metrics.insert(native_raw, move pending)
+}
+
+/// Makes the `call_index`-th (0-based) attempted call of `op` fail with `code`/`message`.
+pub fn TestPlatformBackend.fail_at(
+    mut b: TestPlatformBackend,
+    op: BackendOp,
+    call_index: u64,
+    code: core.ErrorCode,
+    message: str,
+) {
+    b.failures.push(FailureRule {
+        op: op,
+        call_index: call_index,
+        code: code,
+        message: message.clone(),
+    })
+}
+
+fn begin_call(mut b: TestPlatformBackend, op: BackendOp, summary: str) -> u64 {
+    b.calls.push(summary.clone())
+    let idx = op_index(op)
+    let call_index = b.attempts[idx]
+    b.attempts[idx] = call_index + 1
+    call_index
+}
+
+fn injected_failure(b: TestPlatformBackend, op: BackendOp, call_index: u64) -> Option<core.Error> {
+    let i = 0u64
+    while i < b.failures.len() {
+        let rule = b.failures[i]
+        if rule.op == op && rule.call_index == call_index {
+            return Option.Some(core.Error.new(rule.code, rule.message))
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn default_metrics() -> WindowMetrics {
+    WindowMetrics {
+        logical_width: 1,
+        logical_height: 1,
+        pixel_width: 1,
+        pixel_height: 1,
+    }
+}
+
+impl PlatformBackend for TestPlatformBackend {
+    fn backend_init(mut b: TestPlatformBackend) -> () fails { core.Error } {
+        let call_index = begin_call(mut b, BackendOp.Init, "init")
+        if injected_failure(b, BackendOp.Init, call_index) is .Some(err) {
+            fail err
+        }
+        ()
+    }
+
+    fn backend_shutdown(mut b: TestPlatformBackend) -> () fails { core.Error } {
+        let call_index = begin_call(mut b, BackendOp.Shutdown, "shutdown")
+        if injected_failure(b, BackendOp.Shutdown, call_index) is .Some(err) {
+            fail err
+        }
+        ()
+    }
+
+    fn backend_create_window(
+        mut b: TestPlatformBackend,
+        desc: WindowDesc,
+    ) -> NativeWindowHandle fails { core.Error } {
+        let summary = "create_window:${desc.width}x${desc.height}"
+        let call_index = begin_call(mut b, BackendOp.CreateWindow, summary)
+        if injected_failure(b, BackendOp.CreateWindow, call_index) is .Some(err) {
+            fail err
+        }
+        let raw = b.next_native_raw
+        b.next_native_raw += 1
+        NativeWindowHandle { raw: raw }
+    }
+
+    fn backend_destroy_window(
+        mut b: TestPlatformBackend,
+        native: NativeWindowHandle,
+    ) -> () fails { core.Error } {
+        let raw = native.to_raw_u64()
+        let summary = "destroy_window:${raw}"
+        let call_index = begin_call(mut b, BackendOp.DestroyWindow, summary)
+        if injected_failure(b, BackendOp.DestroyWindow, call_index) is .Some(err) {
+            fail err
+        }
+        ()
+    }
+
+    fn backend_window_metrics(
+        mut b: TestPlatformBackend,
+        native: NativeWindowHandle,
+    ) -> WindowMetrics fails { core.Error } {
+        let raw = native.to_raw_u64()
+        let summary = "window_metrics:${raw}"
+        let call_index = begin_call(mut b, BackendOp.WindowMetrics, summary)
+        if injected_failure(b, BackendOp.WindowMetrics, call_index) is .Some(err) {
+            fail err
+        }
+        let current = b.metrics.lookup(raw) ?? default_metrics()
+        // The returned snapshot is the current one; queued changes take effect on the next call.
+        let pending = b.pending_metrics.get_cloned(raw) ?? Vec.new()
+        if pending.len() > 0 {
+            let next = pending[0]
+            let remaining: Vec<WindowMetrics> = Vec.new()
+            let i = 1u64
+            while i < pending.len() {
+                remaining.push(pending[i])
+                i += 1
+            }
+            b.pending_metrics.insert(raw, move remaining)
+            b.metrics.insert(raw, next)
+        }
+        current
+    }
+
+    fn backend_pump_events(
+        mut b: TestPlatformBackend,
+        native: NativeWindowHandle,
+    ) -> Vec<PlatformEvent> fails { core.Error } {
+        let raw = native.to_raw_u64()
+        let summary = "pump_events:${raw}"
+        let call_index = begin_call(mut b, BackendOp.PumpEvents, summary)
+        if injected_failure(b, BackendOp.PumpEvents, call_index) is .Some(err) {
+            fail err
+        }
+        let queued: Vec<PlatformEvent> = match b.events.remove(raw) {
+            Option.Some(events) => events,
+            Option.None => Vec.new(),
+        }
+        queued
+    }
+}

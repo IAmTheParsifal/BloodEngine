@@ -1,0 +1,273 @@
+namespace platform
+
+/// Lifecycle state of a [[Platform]] service.
+/// Uninitialized -> Initialized (initialize succeeds) or Failed (backend init fails);
+/// Initialized -> Stopped (shutdown); Failed -> Stopped (shutdown clears failed state);
+/// Stopped -> Initialized (explicit restart via initialize). Window calls require Initialized.
+@derive(Copy, Eq, Hash, Show)
+pub enum PlatformState {
+    Uninitialized,
+    Initialized,
+    Stopped,
+    Failed,
+}
+
+/// Stable uppercase state name for diagnostics.
+pub fn PlatformState.as_str(s: PlatformState) -> str {
+    match s {
+        PlatformState.Uninitialized => "UNINITIALIZED",
+        PlatformState.Initialized => "INITIALIZED",
+        PlatformState.Stopped => "STOPPED",
+        PlatformState.Failed => "FAILED",
+    }
+}
+
+/// Backend operations behind [[Platform]] (static dispatch; no stored closures or dynamic
+/// dispatch; engine-owned types only, no SDL types or raw pointers in this surface).
+///
+/// Failure contract (approved core.ErrorCode variants):
+/// - `backend_init`: fails PLATFORM_INIT_FAILED (message includes the underlying detail);
+///   a failing backend cleans up its own partial state before returning.
+/// - `backend_shutdown`: best-effort; may fail with backend-owned codes. Platform still
+///   transitions to Stopped and preserves the first error.
+/// - `backend_create_window`: receives a validated WindowDesc; on failure leaves no native
+///   window and fails WINDOW_CREATE_FAILED (or INVALID_ARGUMENT for backend-side input checks).
+/// - `backend_destroy_window`: destroys the native window for a live native handle; fails
+///   INVALID_HANDLE if the native identity is unknown/destroyed.
+/// - `backend_window_metrics`: returns current metrics for a live native handle; may fail
+///   INVALID_HANDLE for a stale native identity. Platform re-validates metrics invariants.
+/// - `backend_pump_events`: non-blocking; returns queued events for a live native window in
+///   FIFO order and drains them. Fallible so backend failures can be surfaced and injected
+///   in tests (the SDL backend is expected to succeed).
+pub trait PlatformBackend {
+    fn backend_init(mut b: Self) -> () fails { core.Error }
+    fn backend_shutdown(mut b: Self) -> () fails { core.Error }
+    fn backend_create_window(mut b: Self, desc: WindowDesc) -> NativeWindowHandle fails { core.Error }
+    fn backend_destroy_window(mut b: Self, native: NativeWindowHandle) -> () fails { core.Error }
+    fn backend_window_metrics(mut b: Self, native: NativeWindowHandle) -> WindowMetrics fails { core.Error }
+    fn backend_pump_events(mut b: Self, native: NativeWindowHandle) -> Vec<PlatformEvent> fails { core.Error }
+}
+
+@derive(Copy, Eq, Show)
+struct WindowEntry {
+    handle: WindowHandle
+    native: NativeWindowHandle
+}
+
+/// Engine-owned platform service: owns the backend, the window handle table (WindowSlots)
+/// and creation-ordered window records. Pure orchestration over [[PlatformBackend]]; no
+/// global state and no direct SDL/FFI calls.
+///
+/// Lifecycle rules:
+/// - Window operations (`create_window`, `destroy_window`, `window_metrics`, `pump_events`,
+///   `native_window_handle`) require Initialized; otherwise they fail INVALID_STATE without
+///   calling the backend.
+/// - `initialize` from Uninitialized or Stopped calls `backend_init`. Double initialize
+///   fails PLATFORM_ALREADY_INITIALIZED (`already_initialized_error`) without a backend call.
+///   Initialize from Failed fails INVALID_STATE until `shutdown` clears it. If `backend_init`
+///   fails, the first error is preserved unchanged, state becomes Failed, and no backend
+///   shutdown is called (the backend unwinds its own partial state per the boundary contract).
+/// - `shutdown` is idempotent from Stopped and a no-op success from Uninitialized/Failed
+///   (clearing to Stopped without calling the backend). From Initialized it destroys
+///   remaining live windows in reverse creation order, then calls `backend_shutdown`;
+///   it is best-effort (remaining windows and backend shutdown still run after a failure),
+///   always ends in Stopped with no live windows, and returns the first error unchanged.
+/// - Failed `destroy_window` leaves the window live and its handle valid (retryable).
+/// - Failed `create_window` registers no slot and leaves the platform unchanged.
+pub struct Platform<B: PlatformBackend> {
+    backend: B,
+    state: PlatformState,
+    slots: WindowSlots,
+    windows: Vec<WindowEntry>,
+}
+
+/// Creates a platform service in Uninitialized state owning `backend`.
+pub fn Platform.new<B: PlatformBackend>(move backend: B) -> Platform<B> {
+    let slots = WindowSlots.new()
+    let windows: Vec<WindowEntry> = Vec.new()
+    Platform { backend, state: PlatformState.Uninitialized, slots, windows }
+}
+
+pub fn Platform.state<B: PlatformBackend>(p: Platform<B>) -> PlatformState {
+    p.state
+}
+
+pub fn Platform.is_initialized<B: PlatformBackend>(p: Platform<B>) -> bool {
+    p.state == PlatformState.Initialized
+}
+
+/// Number of live (registered) windows.
+pub fn Platform.window_count<B: PlatformBackend>(p: Platform<B>) -> u64 {
+    p.windows.len()
+}
+
+/// Read-only view of the owned backend (for tests/inspection; no mutable access).
+pub fn Platform.backend<B: PlatformBackend>(p: Platform<B>) -> view B {
+    p.backend
+}
+
+/// Initializes the backend (Uninitialized or Stopped -> Initialized).
+/// Double initialize fails PLATFORM_ALREADY_INITIALIZED; initialize from Failed fails
+/// INVALID_STATE (call shutdown first). Backend init failure preserves the error, sets
+/// state Failed and does not call backend shutdown.
+pub fn Platform.initialize<B: PlatformBackend>(mut p: Platform<B>) -> () fails { core.Error } {
+    if p.state == PlatformState.Initialized {
+        fail already_initialized_error()
+    }
+    if p.state == PlatformState.Failed {
+        fail core.Error.new(core.ErrorCode.InvalidState, "Platform initialize is not allowed in state FAILED")
+            .with_suggestion("Call shutdown to clear the failed state, then initialize again.")
+    }
+    let result = try p.backend.backend_init()
+    if result is .Err(e) {
+        p.state = PlatformState.Failed
+        fail e
+    }
+    p.state = PlatformState.Initialized
+    ()
+}
+
+/// Shuts the platform down. Idempotent from Stopped; no-op success from Uninitialized and
+/// Failed (clears to Stopped without calling the backend). From Initialized destroys
+/// remaining windows in reverse creation order, then calls backend shutdown; all steps run
+/// even after an error, state becomes Stopped with no live windows, and the first error is
+/// preserved.
+pub fn Platform.shutdown<B: PlatformBackend>(mut p: Platform<B>) -> () fails { core.Error } {
+    if p.state == PlatformState.Stopped {
+        return ()
+    }
+    if p.state == PlatformState.Uninitialized || p.state == PlatformState.Failed {
+        p.state = PlatformState.Stopped
+        return ()
+    }
+    let first_error: Option<core.Error> = Option.None
+    let i = p.windows.len()
+    while i > 0 {
+        i -= 1
+        let entry = p.windows[i]
+        let destroy_result = try p.backend.backend_destroy_window(entry.native)
+        if destroy_result is .Err(e) {
+            if first_error.is_none() {
+                first_error = Option.Some(move e)
+            }
+        }
+        // The platform is shutting down: release the slot regardless of backend failure so
+        // no live handle survives shutdown.
+        let _slot_result = try p.slots.destroy(entry.handle)
+    }
+    p.windows = Vec.new()
+    let shutdown_result = try p.backend.backend_shutdown()
+    if shutdown_result is .Err(e) {
+        if first_error.is_none() {
+            first_error = Option.Some(move e)
+        }
+    }
+    p.state = PlatformState.Stopped
+    if first_error is .Some(e) {
+        fail e
+    }
+    ()
+}
+
+/// Validates `desc`, creates a native window through the backend and registers a handle.
+/// Requires Initialized (INVALID_STATE); invalid desc fails INVALID_ARGUMENT with field
+/// context before any backend call; backend failure fails without registering a slot.
+pub fn Platform.create_window<B: PlatformBackend>(
+    mut p: Platform<B>,
+    desc: WindowDesc,
+) -> WindowHandle fails { core.Error } {
+    require_initialized(p, "create_window")?
+    WindowDesc.validate(desc)?
+    let native = p.backend.backend_create_window(desc)?
+    let handle = p.slots.create()
+    p.windows.push(WindowEntry { handle: handle, native: native })
+    handle
+}
+
+/// Destroys a live window: validates state and handle, asks the backend to destroy the
+/// native window, then frees the slot (bumping its generation). Stale/unknown/double-destroyed
+/// handles fail INVALID_HANDLE (field "window") without calling the backend. A backend
+/// failure leaves the window registered and its handle valid.
+pub fn Platform.destroy_window<B: PlatformBackend>(
+    mut p: Platform<B>,
+    w: WindowHandle,
+) -> () fails { core.Error } {
+    require_initialized(p, "destroy_window")?
+    let idx = match find_window_index(p.windows, w) {
+        Option.Some(i) => i,
+        Option.None => fail stale_handle_error(w),
+    }
+    let entry = p.windows[idx]
+    p.backend.backend_destroy_window(entry.native)?
+    let kept: Vec<WindowEntry> = Vec.new()
+    let k = 0u64
+    while k < p.windows.len() {
+        if k != idx {
+            kept.push(p.windows[k])
+        }
+        k += 1
+    }
+    p.windows = kept
+    p.slots.destroy(entry.handle)?
+    ()
+}
+
+/// Current metrics for a live window; validates state, handle (INVALID_HANDLE) and the
+/// backend-provided metrics invariants (INVALID_ARGUMENT with field context if logical
+/// dimensions are zero).
+pub fn Platform.window_metrics<B: PlatformBackend>(
+    mut p: Platform<B>,
+    w: WindowHandle,
+) -> WindowMetrics fails { core.Error } {
+    require_initialized(p, "window_metrics")?
+    let native = window_native(p, w)?
+    let metrics = p.backend.backend_window_metrics(native)?
+    WindowMetrics.validate(metrics)?
+    metrics
+}
+
+/// Drains and returns queued events for a live window in FIFO order. Requires Initialized
+/// (INVALID_STATE) and a live handle (INVALID_HANDLE); backend failures propagate.
+pub fn Platform.pump_events<B: PlatformBackend>(
+    mut p: Platform<B>,
+    w: WindowHandle,
+) -> Vec<PlatformEvent> fails { core.Error } {
+    require_initialized(p, "pump_events")?
+    let native = window_native(p, w)?
+    p.backend.backend_pump_events(native)?
+}
+
+fn require_initialized<B: PlatformBackend>(p: Platform<B>, operation: str) -> () fails { core.Error } {
+    if p.state != PlatformState.Initialized {
+        fail core.Error.new(
+            core.ErrorCode.InvalidState,
+            "${operation} requires an initialized Platform (current state ${p.state.as_str()})",
+        ).with_suggestion("Call initialize before using windows; after shutdown call initialize again.")
+    }
+    ()
+}
+
+fn stale_handle_error(w: WindowHandle) -> core.Error {
+    let detail = "window handle slot ${w.index()} generation ${w.generation()} is stale, unknown or already destroyed"
+    invalid_handle_error(detail)
+}
+
+fn find_window_index(entries: Vec<WindowEntry>, w: WindowHandle) -> Option<u64> {
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].handle == w {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn window_native<B: PlatformBackend>(p: Platform<B>, w: WindowHandle) -> NativeWindowHandle fails { core.Error } {
+    let found = find_window_index(p.windows, w)
+    if found is .None {
+        fail stale_handle_error(w)
+    }
+    let idx = found ?? 0
+    p.windows[idx].native
+}
