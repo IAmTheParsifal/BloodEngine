@@ -11,6 +11,8 @@
 - No dependency, compiler version or native archive is added without Agent 0 approval and a recorded exact version/hash (BE-002).
 - Verified commands today: `blood check`, `blood lint`, `blood test --engine vm`. Blocked today: `blood test` (native), `blood build`, `blood run` (no Clang/MSVC/Windows SDK). `docs/setup.md` (Agent 1, BE-001) is the authoritative setup/verification document; it must distinguish **verified** from **untested** steps.
 - Definition of "verified" for any agent report: the exact command was run by that agent and its observed outcome is quoted. "Compiles" is never evidence of runtime behavior.
+- **Storage rule:** nothing is stored on `C:`. Point `TEMP`/`TMP`, `BLOOD_CACHE_DIR`, `BLOOD_PKG_CACHE` and `BLOOD_DB` at `E:` for every command; experiments live under `E:\Temp` and are deleted when done. Verified values are listed in `AGENTS.md`.
+- **Remote:** `origin` is `https://github.com/IAmTheParsifal/BloodEngine` (`main`). Agent 0 commits and pushes after each integrated batch; specialists leave git mutations to Agent 0.
 
 ## 2. Platform ↔ graphics boundary (M0 proposal required, signature-level approval before coding)
 

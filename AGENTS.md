@@ -46,6 +46,23 @@ BloodEngine is a small, robust, native-first 2D/3D game engine written primarily
 - `docs/proposals/` and `docs/reports/` are per-task scratch: only the assigned agent writes its own named file.
 - Shared files (`IMPLEMENTATION_PLAN.md`, `AGENTS.md`, `README.md`, `ADR/`, `docs/contracts/`, workspace manifests) have exactly one editor at a time; Agent 0 assigns that editor in the task.
 
+## Storage rule (project owner, mandatory)
+
+- **Never store or save anything on `C:`** — the drive is nearly full. Temp files, caches, downloads, build outputs and experiments go on `E:` only (the checkout is on `E:`).
+- Before running `blood` (or any tool that caches in temp) in a shell, point everything to `E:`:
+  ```powershell
+  $env:TEMP='E:\Temp'; $env:TMP='E:\Temp'
+  $env:BLOOD_CACHE_DIR='E:\BloodEngine-cache\blood\cache'
+  $env:BLOOD_PKG_CACHE='E:\BloodEngine-cache\pkgs'
+  $env:BLOOD_DB='E:\BloodEngine-cache\db'
+  ```
+- Temp experiment packages live under `E:\Temp\...` and are deleted when done. If a tool ignores these variables and writes to `C:`, stop and report it.
+
+## GitHub repository
+
+- Remote: `origin` → `https://github.com/IAmTheParsifal/BloodEngine`, branch `main`.
+- Agent 0 commits and pushes regularly after each integrated task/proposal batch. Specialists do not run git mutations unless a task explicitly assigns them.
+
 ## Working rules
 
 - Branch per task: `agent/<platform|core|graphics|runtime>/BE-XXX-slug`; Agent 0 controls merges into `main`. Until Agent 0 says otherwise, agents only edit their working tree and leave committing to the orchestrator.
